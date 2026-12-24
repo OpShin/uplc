@@ -7,7 +7,7 @@ In particular, constants are parsed type-directed.
 
 Deviations (extensions for backwards compatibility with the legacy Aiken dialect
 and names produced by this library):
-- types `list<t>` and `pair<t1, t2>`, pair values `[a, b]` and data values given as
+- types `list<t>`, `array<t>` and `pair<t1, t2>`, pair values `[a, b]` and data values given as
   CBOR hex (`#d87980`)
 - names may contain unicode word characters, start with digits or `~'` and contain `!#~`
 - builtin function names are matched case-insensitively
@@ -62,6 +62,7 @@ TYPE_ARITIES = {
     "unit": 0,
     "bool": 0,
     "list": 1,
+    "array": 1,
     "pair": 2,
     "data": 0,
     "bls12_381_G1_element": 0,
@@ -425,6 +426,10 @@ class Parser:
             elem_typ = typ.args[0]
             values = self.con_list(lambda: self.constant_of(elem_typ, False))
             return ast.BuiltinList(values, self.sample_value(elem_typ))
+        if name == "array":
+            elem_typ = typ.args[0]
+            values = self.con_list(lambda: self.constant_of(elem_typ, False))
+            return ast.BuiltinArray(values, self.sample_value(elem_typ))
         if name == "pair":
             if self.peek("["):
                 # legacy Aiken dialect
@@ -466,6 +471,8 @@ class Parser:
         name = typ.name
         if name == "list":
             return ast.BuiltinList([], self.sample_value(typ.args[0]))
+        if name == "array":
+            return ast.BuiltinArray([], self.sample_value(typ.args[0]))
         if name == "pair":
             return ast.BuiltinPair(*map(self.sample_value, typ.args))
         return {

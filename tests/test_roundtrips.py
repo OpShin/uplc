@@ -97,7 +97,12 @@ def rec_const_strategies(uplc_constant):
         uplc_constant,
         hst.integers(min_value=0, max_value=5),
     )
-    return hst.one_of(uplc_builtin_list, uplc_builtin_pair)
+    uplc_builtin_array = hst.builds(
+        lambda x, y: BuiltinArray(frozenlist([x] * y), x),
+        uplc_constant,
+        hst.integers(min_value=0, max_value=5),
+    )
+    return hst.one_of(uplc_builtin_list, uplc_builtin_pair, uplc_builtin_array)
 
 
 uplc_constant = hst.recursive(

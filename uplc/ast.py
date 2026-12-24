@@ -486,6 +486,42 @@ class BuiltinList(Constant):
             return BuiltinList(self.values[item], self.sample_value)
 
 
+@dataclass(frozen=True, init=False)
+class BuiltinArray(Constant):
+    values: List[Constant]
+    # the element type, as for BuiltinList
+    sample_value: Constant
+
+    def __init__(self, values, sample_value=None):
+        object.__setattr__(self, "values", frozenlist(values))
+        if not values:
+            assert (
+                sample_value is not None
+            ), "Need to provide a sample value for empty arrays to infer the type"
+            object.__setattr__(self, "sample_value", sample_value)
+        else:
+            object.__setattr__(self, "sample_value", values[0])
+
+    def typestring(self, dialect=UPLCDialect.Plutus):
+        if dialect == UPLCDialect.LegacyAiken:
+            return f"array<{self.sample_value.typestring(dialect=dialect)}>"
+        return f"(array {self.sample_value.typestring(dialect=dialect)})"
+
+    def valuestring(self, dialect=UPLCDialect.Plutus):
+        return f"[{', '.join(v.valuestring(dialect=dialect) for v in self.values)}]"
+
+    def ex_mem(self) -> int:
+        # upstream: the memory usage of an array is its length
+        return len(self.values)
+
+    def __eq__(self, other):
+        assert isinstance(other, BuiltinArray), "Can only compare two arrays"
+        return (
+            self.values == other.values
+            and self.sample_value.typestring() == other.sample_value.typestring()
+        )
+
+
 @dataclass(frozen=True)
 class PlutusData(Constant):
     def dumps(self, dialect=UPLCDialect.Plutus):
@@ -909,6 +945,18 @@ class BuiltInFun(Enum):
     CountSetBits = 84
     FindFirstSetBit = 85
     Ripemd_160 = 86
+    # Batch 6
+    ExpModInteger = 87
+    DropList = 88
+    # Arrays
+    LengthOfArray = 89
+    ListToArray = 90
+    IndexArray = 91
+    # BLS12_381 multi scalar multiplication
+    Bls12_381_G1_MultiScalarMul = 92
+    Bls12_381_G2_MultiScalarMul = 93
+    # Batch 7
+    MultiIndexArray = 101
 
 
 # Builtin names (as printed by the reference implementation) that differ from
@@ -931,6 +979,8 @@ _BUILTIN_NAME_OVERRIDES = {
     BuiltInFun.Bls12_381_MillerLoop: "bls12_381_millerLoop",
     BuiltInFun.Bls12_381_MulMlResult: "bls12_381_mulMlResult",
     BuiltInFun.Bls12_381_FinalVerify: "bls12_381_finalVerify",
+    BuiltInFun.Bls12_381_G1_MultiScalarMul: "bls12_381_G1_multiScalarMul",
+    BuiltInFun.Bls12_381_G2_MultiScalarMul: "bls12_381_G2_multiScalarMul",
 }
 
 
@@ -1222,6 +1272,82 @@ def _replicate_bytes(length: BuiltinInteger, val: BuiltinInteger):
     return BuiltinByteString(bytes([val.value] * length.value))
 
 
+EXP_MOD_BOUND = 1 << 8191
+
+
+def _exp_mod_integer(b: BuiltinInteger, e: BuiltinInteger, m: BuiltinInteger):
+    # see PlutusCore.Crypto.ExpMod.expMod, checks in the same order
+    b, e, m = b.value, e.value, m.value
+    if not 0 < m < EXP_MOD_BOUND:
+        raise RuntimeError(f"expModInteger: invalid modulus {m}")
+    if m == 1:
+        return BuiltinInteger(0)
+    if b == 0 and e < 0:
+        raise RuntimeError(f"expModInteger: 0 is not invertible modulo {m}")
+    if not all(-EXP_MOD_BOUND <= x < EXP_MOD_BOUND for x in (b, e)):
+        raise RuntimeError("expModInteger: out of bounds")
+    # python raises a ValueError if b is not invertible modulo m (for e < 0)
+    return BuiltinInteger(pow(b, e, m))
+
+
+def _drop_list(n: BuiltinInteger, xs: BuiltinList):
+    return BuiltinList(xs.values[max(n.value, 0) :], xs.sample_value)
+
+
+INT64_MIN, INT64_MAX = -(1 << 63), (1 << 63) - 1
+
+
+def _index_array(arr: BuiltinArray, n: BuiltinInteger):
+    # the index is unlifted to an Int (int64), which fails for larger values
+    if not INT64_MIN <= n.value <= INT64_MAX:
+        raise RuntimeError(f"indexArray: index {n.value} does not fit into Int")
+    if not 0 <= n.value < len(arr.values):
+        raise RuntimeError(f"Array index out of bounds: {n.value}")
+    return arr.values[n.value]
+
+
+MULTI_INDEX_ARRAY_MAX_INDICES = 1024
+
+
+def _multi_index_array(arr: BuiltinArray, indices: BuiltinList):
+    assert isinstance(
+        indices.sample_value, BuiltinInteger
+    ), "multiIndexArray expects a list of integers"
+    if len(indices.values) > MULTI_INDEX_ARRAY_MAX_INDICES:
+        raise RuntimeError(
+            f"multiIndexArray: too many indices (maximum is {MULTI_INDEX_ARRAY_MAX_INDICES})"
+        )
+    res = []
+    for i in indices.values:
+        if not 0 <= i.value < len(arr.values):
+            raise RuntimeError(f"multiIndexArray: array index out of bounds: {i.value}")
+        res.append(arr.values[i.value])
+    return BuiltinList(res, arr.sample_value)
+
+
+MSM_SCALAR_BOUND = 1 << (64 * 64 - 1)
+
+
+def _multi_scalar_mul(element_type, zero):
+    def multi_scalar_mul(scalars: BuiltinList, points: BuiltinList):
+        assert isinstance(
+            scalars.sample_value, BuiltinInteger
+        ), "multiScalarMul expects a list of integers as scalars"
+        assert isinstance(
+            points.sample_value, element_type
+        ), f"multiScalarMul expects a list of {element_type.__name__} as points"
+        for s in scalars.values:
+            if not -MSM_SCALAR_BOUND <= s.value < MSM_SCALAR_BOUND:
+                raise RuntimeError("Scalar exceeds 512-byte bound for multiScalarMul")
+        res = zero()
+        # like zip in Haskell, superfluous scalars or points are ignored
+        for s, p in zip(scalars.values, points.values):
+            res = res + p.value.scalar_mul(s.value)
+        return element_type(res)
+
+    return multi_scalar_mul
+
+
 two_ints = typechecked(BuiltinInteger, BuiltinInteger)
 two_bytestrings = typechecked(BuiltinByteString, BuiltinByteString)
 two_strings = typechecked(BuiltinString, BuiltinString)
@@ -1443,11 +1569,28 @@ BuiltInFunEvalMap = {
     BuiltInFun.Bls12_381_FinalVerify: typechecked(
         BuiltinBLS12381Mlresult, BuiltinBLS12381Mlresult
     )(lambda x, y: BuiltinBool(pyblst().final_verify(x.value, y.value))),
+    BuiltInFun.ExpModInteger: typechecked(
+        BuiltinInteger, BuiltinInteger, BuiltinInteger
+    )(_exp_mod_integer),
+    BuiltInFun.DropList: typechecked(BuiltinInteger, BuiltinList)(_drop_list),
+    BuiltInFun.LengthOfArray: typechecked(BuiltinArray)(
+        lambda x: BuiltinInteger(len(x.values))
+    ),
+    BuiltInFun.ListToArray: typechecked(BuiltinList)(
+        lambda x: BuiltinArray(x.values, x.sample_value)
+    ),
+    BuiltInFun.IndexArray: typechecked(BuiltinArray, BuiltinInteger)(_index_array),
+    BuiltInFun.MultiIndexArray: typechecked(BuiltinArray, BuiltinList)(
+        _multi_index_array
+    ),
+    BuiltInFun.Bls12_381_G1_MultiScalarMul: typechecked(BuiltinList, BuiltinList)(
+        _multi_scalar_mul(BuiltinBLS12381G1Element, lambda: pyblst().BlstP1Element())
+    ),
+    BuiltInFun.Bls12_381_G2_MultiScalarMul: typechecked(BuiltinList, BuiltinList)(
+        _multi_scalar_mul(BuiltinBLS12381G2Element, lambda: pyblst().BlstP2Element())
+    ),
 }
 
-
-# For builtins whose costing does not use the plain ex_mem of the arguments:
-# maps the builtin to a function from the argument list to the sizes seen by the cost model
 SAT_INT_MAX = (1 << 63) - 1
 
 
@@ -1456,7 +1599,11 @@ def _num_bytes_costed_as_num_words(arg: AST) -> int:
     return (abs(arg.value) - 1) // 8 + 1
 
 
+# Size measures of builtin arguments that differ from the plain ex_mem() of the arguments
+# (see ExMemoryUsage.hs and the argument types of the denotations in Builtins.hs).
+# Lists and arrays are measured by their length (memoryUsage of [a] and Vector a).
 BuiltInFunArgSizeMap: Dict[BuiltInFun, typing.Callable[[List[AST]], List[int]]] = {
+    # NumBytesCostedAsNumWords
     BuiltInFun.IntegerToByteString: lambda args: [
         args[0].ex_mem(),
         _num_bytes_costed_as_num_words(args[1]),
@@ -1466,7 +1613,28 @@ BuiltInFunArgSizeMap: Dict[BuiltInFun, typing.Callable[[List[AST]], List[int]]] 
         _num_bytes_costed_as_num_words(args[0]),
         args[1].ex_mem(),
     ],
+    # IntegerCostedLiterally (abs value, saturated to maxBound::SatInt), list length
+    BuiltInFun.DropList: lambda args: [
+        min(abs(args[0].value), SAT_INT_MAX),
+        len(args[1].values),
+    ],
+    BuiltInFun.ListToArray: lambda args: [len(args[0].values)],
+    # the index is an Int, whose memoryUsage is 1
+    BuiltInFun.IndexArray: lambda args: [len(args[0].values), 1],
+    BuiltInFun.MultiIndexArray: lambda args: [
+        len(args[0].values),
+        len(args[1].values),
+    ],
+    BuiltInFun.Bls12_381_G1_MultiScalarMul: lambda args: [
+        len(args[0].values),
+        len(args[1].values),
+    ],
+    BuiltInFun.Bls12_381_G2_MultiScalarMul: lambda args: [
+        len(args[0].values),
+        len(args[1].values),
+    ],
 }
+
 
 BuiltInFunForceMap = defaultdict(int)
 BuiltInFunForceMap.update(
@@ -1482,6 +1650,11 @@ BuiltInFunForceMap.update(
         BuiltInFun.TailList: 1,
         BuiltInFun.NullList: 1,
         BuiltInFun.ChooseData: 1,
+        BuiltInFun.DropList: 1,
+        BuiltInFun.LengthOfArray: 1,
+        BuiltInFun.ListToArray: 1,
+        BuiltInFun.IndexArray: 1,
+        BuiltInFun.MultiIndexArray: 1,
     }
 )
 

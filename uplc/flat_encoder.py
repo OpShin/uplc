@@ -239,6 +239,9 @@ class FlatEncodingVisitor(NodeVisitor):
     def visit_BuiltinList(self, n: BuiltinList):
         self.visit_Constant(n)
 
+    def visit_BuiltinArray(self, n: BuiltinArray):
+        self.visit_Constant(n)
+
     def visit_PlutusData(self, n: PlutusData):
         self.visit_Constant(n)
 
@@ -282,6 +285,13 @@ class ConstantValueFlatEncodingVisitor(NodeVisitor):
         self.visit(n.r_value)
 
     def visit_BuiltinList(self, n: BuiltinList):
+        for v in n.values:
+            self.bit_writer.write("1")
+            self.visit(v)
+        self.bit_writer.write("0")
+
+    def visit_BuiltinArray(self, n: BuiltinArray):
+        # encoded exactly like a list
         for v in n.values:
             self.bit_writer.write("1")
             self.visit(v)
@@ -340,6 +350,13 @@ class ConstantTypeFlatEncodingVisitor(NodeVisitor):
         self.bit_writer.write_nibble(7)
         self.bit_writer.write("1")
         self.bit_writer.write_nibble(5)
+        self.bit_writer.write("1")
+        self.visit(n.sample_value)
+
+    def visit_BuiltinArray(self, n: BuiltinArray):
+        self.bit_writer.write_nibble(7)
+        self.bit_writer.write("1")
+        self.bit_writer.write_nibble(12)
         self.bit_writer.write("1")
         self.visit(n.sample_value)
 
