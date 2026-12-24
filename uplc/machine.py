@@ -53,6 +53,51 @@ def transfer_arg_stack(args: List[AST], context: Context) -> Context:
     return transfer_arg_stack(args[:-1], FrameApplyFunArg(args[-1], context))
 
 
+def case_builtin(value: AST, branches: List[AST]):
+    n_branches = len(branches)
+    if isinstance(value, BuiltinUnit):
+        if n_branches == 1:
+            return branches[0], []
+        raise RuntimeError(f"Casing on unit requires 1 branch, got {n_branches}")
+    if isinstance(value, BuiltinBool):
+        if not value.value and n_branches in (1, 2):
+            return branches[0], []
+        if value.value and n_branches == 2:
+            return branches[1], []
+        raise RuntimeError(
+            f"Case on bool {value.value} out of bounds for {n_branches} branches"
+        )
+    if isinstance(value, BuiltinInteger):
+        if 0 <= value.value < n_branches:
+            return branches[value.value], []
+        raise RuntimeError(
+            f"Case on integer {value.value} out of bounds for {n_branches} branches"
+        )
+    if isinstance(value, BuiltinList):
+        if n_branches == 1:
+            if not value.values:
+                raise RuntimeError(
+                    "Expected non-empty list, got empty list for casing list"
+                )
+            return branches[0], [
+                value.values[0],
+                BuiltinList(value.values[1:], value.sample_value),
+            ]
+        if n_branches == 2:
+            if not value.values:
+                return branches[1], []
+            return branches[0], [
+                value.values[0],
+                BuiltinList(value.values[1:], value.sample_value),
+            ]
+        raise RuntimeError(f"Casing on list requires 1 or 2 branches, got {n_branches}")
+    if isinstance(value, BuiltinPair):
+        if n_branches == 1:
+            return branches[0], [value.l_value, value.r_value]
+        raise RuntimeError(f"Casing on pair requires 1 branch, got {n_branches}")
+    raise RuntimeError("Scrutinized non-constr in case")
+
+
 class Machine:
     def __init__(
         self,
@@ -244,14 +289,16 @@ class Machine:
                     Constr(context.tag, resolved_fields),
                 )
         elif isinstance(context, FrameCases):
-            if not isinstance(value, Constr):
-                raise RuntimeError("Scrutinized non-constr in case")
-            try:
-                branch = context.branches[value.tag]
-            except IndexError as e:
-                raise RuntimeError("No branch provided for constr tag") from None
+            if isinstance(value, Constr):
+                try:
+                    branch = context.branches[value.tag]
+                except IndexError as e:
+                    raise RuntimeError("No branch provided for constr tag") from None
+                fields = value.fields
+            else:
+                branch, fields = case_builtin(value, context.branches)
             return Compute(
-                transfer_arg_stack(value.fields, context.ctx),
+                transfer_arg_stack(fields, context.ctx),
                 context.env,
                 branch,
             )
