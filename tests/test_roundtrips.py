@@ -358,6 +358,56 @@ uplc_builtin_branching = hst.recursive(
     max_leaves=4,
 )
 
+# well-typed list programs for case_builtins with assume_typed: the variable x is always a list
+_TYPED_LIST_VAR = "x"
+uplc_int_list = hst.builds(
+    lambda vs: BuiltinList([BuiltinInteger(v) for v in vs], BuiltinInteger(0)),
+    hst.lists(hst.integers(-2, 2), max_size=3),
+)
+_x = Variable(_TYPED_LIST_VAR)
+uplc_typed_list_leaf = hst.one_of(
+    hst.just(Apply(Force(BuiltIn(BuiltInFun.HeadList)), _x)),
+    hst.just(Apply(Force(BuiltIn(BuiltInFun.TailList)), _x)),
+    hst.just(_x),
+    uplc_int_list,
+    uplc_constant,
+    uplc_builtin_fun,
+)
+uplc_typed_list_bool = hst.one_of(
+    hst.builds(BuiltinBool, hst.booleans()),
+    hst.just(Apply(BuiltIn(BuiltInFun.NullList), _x)),
+)
+uplc_typed_list_expr = hst.recursive(
+    uplc_typed_list_leaf,
+    lambda inner: hst.one_of(
+        hst.builds(
+            _builtin_branching(BuiltInFun.ChooseList, 2),
+            hst.just(_x),
+            inner,
+            inner,
+            hst.just(True),
+        ),
+        hst.builds(
+            _builtin_branching(BuiltInFun.IfThenElse, 1),
+            uplc_typed_list_bool,
+            inner,
+            inner,
+            hst.booleans(),
+        ),
+        # rebinding x to a different list
+        hst.builds(
+            lambda body, l: Apply(Lambda(_TYPED_LIST_VAR, body), l),
+            inner,
+            uplc_int_list,
+        ),
+        hst.builds(lambda a: Apply(Lambda("y", a), _x), inner),
+        hst.builds(Apply, inner, inner),
+        hst.builds(Delay, inner),
+        hst.builds(Lambda, hst.just("y"), inner),
+    ),
+    max_leaves=8,
+)
+
 
 def has_correct_version(x: Program):
     v = PlutusVersionEnforcer()
@@ -735,6 +785,23 @@ class HypothesisTests(unittest.TestCase):
             return
         orig_p = parse(code).term
         rewrite_p = case_builtins.CaseBuiltinsOptimizer().visit(parse(code)).term
+        orig_res = observe(orig_p, OBSERVE_BUDGET_ORIG)
+        rewrite_res = observe(rewrite_p, OBSERVE_BUDGET_REWRITE)
+        assert_equivalent(self, orig_res, rewrite_res, code)
+
+    @hypothesis.given(uplc_typed_list_expr, uplc_int_list)
+    @hypothesis.settings(max_examples=1000, deadline=datetime.timedelta(seconds=1))
+    def test_case_builtins_assume_typed_no_semantic_change(self, body, lst):
+        p = Program((1, 1, 0), Apply(Lambda(_TYPED_LIST_VAR, body), lst))
+        code = dumps(p)
+        if not admissible(p):
+            return
+        orig_p = parse(code).term
+        rewrite_p = (
+            case_builtins.CaseBuiltinsOptimizer(assume_typed=True)
+            .visit(parse(code))
+            .term
+        )
         orig_res = observe(orig_p, OBSERVE_BUDGET_ORIG)
         rewrite_res = observe(rewrite_p, OBSERVE_BUDGET_REWRITE)
         assert_equivalent(self, orig_res, rewrite_res, code)

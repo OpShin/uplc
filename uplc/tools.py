@@ -165,7 +165,10 @@ def compile(
             ),
             ForceDelayRemover() if config.remove_force_delay else NoOp(),
             (
-                CaseBuiltinsOptimizer(protocol_version=protocol_version)
+                CaseBuiltinsOptimizer(
+                    protocol_version=protocol_version,
+                    assume_typed=bool(config.case_builtins_assume_typed),
+                )
                 if config.case_builtins
                 else NoOp()
             ),
