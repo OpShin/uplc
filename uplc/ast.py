@@ -1097,7 +1097,14 @@ def _map_bytes_trunc(foo, fill):
     return ext_trunc_logic
 
 
+def _check_int64(x: BuiltinInteger):
+    """Arguments of type Int in the reference implementation must fit into an Int64"""
+    if not -(2**63) <= x.value < 2**63:
+        raise ValueError(f"Integer argument {x.value} out of Int64 bounds")
+
+
 def _shift_bytes(raw_data: BuiltinByteString, shift_amount: BuiltinInteger):
+    _check_int64(shift_amount)
     # library allows bitops and preserves original len
     data = BitArray(raw_data.value)
     if not data:
@@ -1117,6 +1124,7 @@ def _shift_bytes(raw_data: BuiltinByteString, shift_amount: BuiltinInteger):
 
 
 def _rotate_bytes(raw_data: BuiltinByteString, shift_amount: BuiltinInteger):
+    _check_int64(shift_amount)
     # library allows bitops and preserves original len
     data = BitArray(raw_data.value)
     if not data:
