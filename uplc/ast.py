@@ -911,6 +911,36 @@ class BuiltInFun(Enum):
     Ripemd_160 = 86
 
 
+# Builtin names (as printed by the reference implementation) that differ from
+# lower-casing the first letter of the BuiltInFun member name
+_BUILTIN_NAME_OVERRIDES = {
+    BuiltInFun.Bls12_381_G1_Add: "bls12_381_G1_add",
+    BuiltInFun.Bls12_381_G1_Neg: "bls12_381_G1_neg",
+    BuiltInFun.Bls12_381_G1_ScalarMul: "bls12_381_G1_scalarMul",
+    BuiltInFun.Bls12_381_G1_Equal: "bls12_381_G1_equal",
+    BuiltInFun.Bls12_381_G1_Compress: "bls12_381_G1_compress",
+    BuiltInFun.Bls12_381_G1_Uncompress: "bls12_381_G1_uncompress",
+    BuiltInFun.Bls12_381_G1_HashToGroup: "bls12_381_G1_hashToGroup",
+    BuiltInFun.Bls12_381_G2_Add: "bls12_381_G2_add",
+    BuiltInFun.Bls12_381_G2_Neg: "bls12_381_G2_neg",
+    BuiltInFun.Bls12_381_G2_ScalarMul: "bls12_381_G2_scalarMul",
+    BuiltInFun.Bls12_381_G2_Equal: "bls12_381_G2_equal",
+    BuiltInFun.Bls12_381_G2_Compress: "bls12_381_G2_compress",
+    BuiltInFun.Bls12_381_G2_Uncompress: "bls12_381_G2_uncompress",
+    BuiltInFun.Bls12_381_G2_HashToGroup: "bls12_381_G2_hashToGroup",
+    BuiltInFun.Bls12_381_MillerLoop: "bls12_381_millerLoop",
+    BuiltInFun.Bls12_381_MulMlResult: "bls12_381_mulMlResult",
+    BuiltInFun.Bls12_381_FinalVerify: "bls12_381_finalVerify",
+}
+
+
+def builtin_name(builtin: BuiltInFun) -> str:
+    """The name of the builtin in the textual representation"""
+    if builtin in _BUILTIN_NAME_OVERRIDES:
+        return _BUILTIN_NAME_OVERRIDES[builtin]
+    return builtin.name[0].lower() + builtin.name[1:]
+
+
 def typechecked(*typs):
     def typecheck_decorator(fun):
         if len(typs) == 1:
@@ -1556,7 +1586,7 @@ class ForcedBuiltIn(AST):
                     self.builtin, self.applied_forces - 1, self.bound_arguments
                 )
             ).dumps(dialect=dialect)
-        return f"(builtin {self.builtin.name[0].lower()}{self.builtin.name[1:]})"
+        return f"(builtin {builtin_name(self.builtin)})"
 
     def ex_mem(self) -> int:
         return 1
