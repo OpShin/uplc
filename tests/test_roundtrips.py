@@ -20,7 +20,7 @@ from uplc.transformer.plutus_version_enforcer import (
     PlutusVersionEnforcer,
     UnsupportedTerm,
 )
-from uplc.util import NodeVisitor
+from uplc.util import NodeVisitor, NodeTransformer
 
 from uplc.transformer.unique_variables import UniqueVariableTransformer
 from uplc.util import UnboundVariableVisitor
@@ -30,6 +30,33 @@ from uplc.cost_model import (
     default_builtin_cost_model_plutus_v3,
     default_cek_machine_cost_model_plutus_v3,
 )
+
+
+class ClosureBodyEraser(NodeTransformer):
+    """
+    Replaces closures (lambda and delay values) by a body-less closure of the same kind.
+    Evaluation does not reduce under binders, so optimizations may change the bodies of
+    closures in the result without changing the semantics.
+    """
+
+    def visit_BoundStateLambda(self, node: BoundStateLambda):
+        return Lambda("_", Error())
+
+    def visit_Lambda(self, node: Lambda):
+        return self.visit_BoundStateLambda(node)
+
+    def visit_BoundStateDelay(self, node: BoundStateDelay):
+        return Delay(Error())
+
+    def visit_Delay(self, node: Delay):
+        return self.visit_BoundStateDelay(node)
+
+
+def observable(res):
+    """The observable part of an evaluation result"""
+    if isinstance(res, Exception):
+        return res
+    return ClosureBodyEraser().visit(res)
 
 
 def admissible(p: Program) -> bool:
@@ -378,6 +405,12 @@ class HypothesisTests(unittest.TestCase):
             ),
         )
     )
+    @hypothesis.example(
+        # constant folding rewrites the body of the delay, which is not evaluated
+        parse(
+            "(program 1.1.0 (constr 0 (lam _ (error)) (delay (force (delay (con unit ()))))))"
+        )
+    )
     def test_preeval_no_semantic_change(self, p):
         code = dumps(p)
         if not admissible(p):
@@ -436,8 +469,8 @@ class HypothesisTests(unittest.TestCase):
                     "Original code resulted in something different than a runtime error (exceeding budget) and rewritten result is ok",
                 )
             self.assertEqual(
-                orig_res,
-                rewrite_res,
+                observable(orig_res),
+                observable(rewrite_res),
                 f"Two programs evaluate to different results after optimization in {code}",
             )
         else:
@@ -688,8 +721,8 @@ class HypothesisTests(unittest.TestCase):
                     "Original code resulted in something different than a runtime error (exceeding budget) and rewritten result is ok",
                 )
             self.assertEqual(
-                orig_res,
-                rewrite_res,
+                observable(orig_res),
+                observable(rewrite_res),
                 f"Two programs evaluate to different results after optimization in {code}",
             )
         else:
@@ -764,8 +797,8 @@ class HypothesisTests(unittest.TestCase):
                     "Original code resulted in something different than a runtime error (exceeding budget) and rewritten result is ok",
                 )
             self.assertEqual(
-                orig_res,
-                rewrite_res,
+                observable(orig_res),
+                observable(rewrite_res),
                 f"Two programs evaluate to different results after optimization in {code}",
             )
         else:
