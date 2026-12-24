@@ -1,3 +1,4 @@
+import collections.abc
 import dataclasses
 import enum
 import functools
@@ -15,11 +16,11 @@ from typing import List, Any, Dict, Union, Callable
 import bitarray
 import cbor2
 import frozendict
-from bitstring import BitArray
 from frozenlist2 import frozenlist
+from collections import UserList
+
+import nacl.bindings
 import nacl.exceptions
-from pycardano.crypto.bip32 import BIP32ED25519PublicKey
-from pycardano.serialization import IndefiniteFrozenList, IndefiniteList
 from Crypto.Hash import keccak
 from Crypto.Hash.RIPEMD160 import RIPEMD160Hash
 
@@ -828,8 +829,7 @@ class PlutusConstr(PlutusData):
 
     def to_cbor(self):
         if self.fields:
-            fields = IndefiniteFrozenList([f.to_cbor() for f in self.fields])
-            fields.freeze()
+            fields = IndefiniteList([f.to_cbor() for f in self.fields])
         else:
             fields = []
         if 0 <= self.constructor < 7:
@@ -852,15 +852,17 @@ class PlutusConstr(PlutusData):
         return sum(v.ex_mem() for v in self.fields)
 
 
+class IndefiniteList(UserList):
+    """A list that is CBOR encoded with indefinite length (like pycardano.IndefiniteList)"""
+
+
 def _int_to_bytes(x: int):
     return x.to_bytes((x.bit_length() + 7) // 8, byteorder="big")
 
 
-def default_encoder(
-    encoder: cbor2.CBOREncoder, value: Union[PlutusData, IndefiniteList]
-):
+def default_encoder(encoder: cbor2.CBOREncoder, value: Union[PlutusData, UserList]):
     """A fallback function that encodes PlutusData objects"""
-    if isinstance(value, IndefiniteList):
+    if isinstance(value, UserList):
         # Currently, cbor2 doesn't support indefinite list, therefore we need special
         # handling here to explicitly write header (b'\x9f'), each body item, and footer (b'\xff') to
         # the output bytestring.
@@ -917,8 +919,71 @@ def default_encoder(
     encoder.write(b"\xff")
 
 
-def plutus_cbor_dumps(x):
-    return cbor2.dumps(x, default=default_encoder)
+def _cbor_head(major: int, n: int) -> bytes:
+    """CBOR initial byte(s) with the shortest encoding of the argument"""
+    if n < 24:
+        return bytes([(major << 5) | n])
+    for info, size in ((24, 1), (25, 2), (26, 4), (27, 8)):
+        if n < 1 << (8 * size):
+            return bytes([(major << 5) | info]) + n.to_bytes(size, "big")
+    raise ValueError(f"CBOR argument too large: {n}")
+
+
+def _cbor_bytes(b: bytes) -> bytes:
+    # bytestrings longer than 64 bytes are split into 64 byte chunks (see encodeBs)
+    if len(b) <= 64:
+        return _cbor_head(2, len(b)) + b
+    chunks = (b[i : i + 64] for i in range(0, len(b), 64))
+    return b"\x5f" + b"".join(_cbor_head(2, len(c)) + c for c in chunks) + b"\xff"
+
+
+def _cbor_integer(i: int) -> bytes:
+    if 0 <= i < 2**64:
+        return _cbor_head(0, i)
+    if -(2**64) <= i < 0:
+        return _cbor_head(1, -1 - i)
+    if i > 0:
+        return b"\xc2" + _cbor_bytes(_int_to_bytes(i))
+    return b"\xc3" + _cbor_bytes(_int_to_bytes(-1 - i))
+
+
+def _cbor_data_list(items) -> bytes:
+    # lists are encoded with indefinite length unless empty (Serialise [a] in cborg)
+    if not items:
+        return b"\x80"
+    return b"\x9f" + b"".join(_cbor_data(d) for d in items) + b"\xff"
+
+
+def _cbor_data(d: "PlutusData") -> bytes:
+    """CBOR encoding of Data, as encodeData in PlutusCore/Data.hs"""
+    if isinstance(d, PlutusInteger):
+        return _cbor_integer(d.value)
+    if isinstance(d, PlutusByteString):
+        return _cbor_bytes(d.value)
+    if isinstance(d, PlutusList):
+        return _cbor_data_list(d.value)
+    if isinstance(d, PlutusMap):
+        return _cbor_head(5, len(d.value)) + b"".join(
+            _cbor_data(k) + _cbor_data(v) for k, v in d.value.items()
+        )
+    if isinstance(d, PlutusConstr):
+        c = d.constructor
+        if 0 <= c < 7:
+            return _cbor_head(6, 121 + c) + _cbor_data_list(d.fields)
+        if 7 <= c < 128:
+            return _cbor_head(6, 1280 + c - 7) + _cbor_data_list(d.fields)
+        return (
+            _cbor_head(6, 102)
+            + _cbor_head(4, 2)
+            + _cbor_integer(c)
+            + _cbor_data_list(d.fields)
+        )
+    raise NotImplementedError(f"Can not CBOR encode {type(d)}")
+
+
+def plutus_cbor_dumps(x: "PlutusData") -> bytes:
+    """CBOR encoding of Data (independent of the cbor2 version)"""
+    return _cbor_data(x)
 
 
 def data_from_cbortag(cbor) -> PlutusData:
@@ -939,27 +1004,29 @@ def data_from_cbortag(cbor) -> PlutusData:
         return PlutusInteger(cbor)
     if isinstance(cbor, bytes):
         return PlutusByteString(cbor)
-    if isinstance(cbor, list) or isinstance(cbor, IndefiniteList):
+    # cbor2 decodes lists in map keys to tuples and nested maps in map keys to FrozenDict
+    if isinstance(cbor, (list, tuple, UserList)):
         entries = frozenlist(list(map(data_from_cbortag, cbor)))
         return PlutusList(entries)
-    if isinstance(cbor, dict):
+    if isinstance(cbor, collections.abc.Mapping):
         return PlutusMap(
-            frozendict.frozendict(
-                {data_from_cbortag(k): data_from_cbortag(v) for k, v in cbor.items()}
-            )
+            [(data_from_cbortag(k), data_from_cbortag(v)) for k, v in cbor.items()]
         )
     raise NotImplementedError(f"Unknown cbor type notation in {cbor}")
 
 
 class _DataCborDecoder:
     """
-    Decodes CBOR encoded Data like decodeData in PlutusCore/Data.hs
-    (keeps duplicate map keys, enforces the 64 byte limit on bytestring chunks)
+    Decodes CBOR encoded Data, keeping duplicate map keys.
+    In strict mode exactly like decodeData in PlutusCore/Data.hs (64 byte limit on bytestring
+    chunks, only Data types). Otherwise longer bytestring chunks and booleans (as integers 0/1)
+    are accepted, which is convenient for data produced by other tools.
     """
 
-    def __init__(self, b: bytes):
+    def __init__(self, b: bytes, strict: bool):
         self.b = b
         self.pos = 0
+        self.strict = strict
 
     def byte(self) -> int:
         if self.pos >= len(self.b):
@@ -993,7 +1060,7 @@ class _DataCborDecoder:
 
     def chunk(self, n: int) -> bytes:
         """The payload of a definite length bytestring whose head (length n) was read"""
-        if n > 64:
+        if self.strict and n > 64:
             raise ValueError("ByteString exceeds 64 bytes")
         if self.pos + n > len(self.b):
             raise ValueError("Unexpected end of CBOR input")
@@ -1061,6 +1128,9 @@ class _DataCborDecoder:
             if 1280 <= n < 1401:
                 return PlutusConstr(n - 1280 + 7, self.list_of_data())
             raise ValueError(f"Unrecognized tag {n}")
+        if major == 7 and n in (20, 21) and not self.strict:
+            # CBOR false / true
+            return PlutusInteger(n - 20)
         raise ValueError(f"Unrecognized CBOR major type {major}")
 
     def list_of_data(self):
@@ -1070,8 +1140,13 @@ class _DataCborDecoder:
         return frozenlist(self.sequence(n, self.data))
 
 
-def data_from_cbor(cbor: bytes) -> PlutusData:
-    decoder = _DataCborDecoder(cbor)
+def data_from_cbor(cbor: bytes, strict: bool = False) -> PlutusData:
+    """
+    Decodes CBOR encoded Data.
+    :param strict: decode exactly like the reference implementation (used for data in scripts),
+        otherwise also accept bytestring chunks longer than 64 bytes and booleans (as 0/1)
+    """
+    decoder = _DataCborDecoder(cbor, strict)
     res = decoder.data()
     if decoder.pos != len(cbor):
         raise ValueError("Trailing bytes after CBOR encoded data")
@@ -1393,7 +1468,7 @@ def verify_ed25519(pk: BuiltinByteString, m: BuiltinByteString, s: BuiltinByteSt
     assert len(pk.value) == 32, "Ed25519S PublicKey should be 32 bytes"
     assert len(s.value) == 64, "Ed25519S Signature should be 64 bytes"
     try:
-        BIP32ED25519PublicKey(pk.value[:32], pk.value[32:]).verify(s.value, m.value)
+        nacl.bindings.crypto_sign_open(s.value + m.value, pk.value)
         return BuiltinBool(True)
     except nacl.exceptions.BadSignatureError:
         return BuiltinBool(False)
@@ -1511,48 +1586,31 @@ def _check_int64(x: BuiltinInteger):
 
 
 def _shift_bytes(raw_data: BuiltinByteString, shift_amount: BuiltinInteger):
+    """Shift left (positive amount) or right (negative), filling with zeros, keeping the length"""
     _check_int64(shift_amount)
-    # library allows bitops and preserves original len
-    data = BitArray(raw_data.value)
-    if not data:
-        # shifting empty bitstring results in empty bitstring
-        return raw_data
-
-    # Perform the left shift if shift > 0
-    if shift_amount.value >= 0:
-        shifted_value = data << shift_amount.value
-    else:
-        shifted_value = data >> -shift_amount.value
-
-    # Convert the shifted integer back to bytes
-    shifted_bytes = shifted_value.bytes
-
-    return BuiltinByteString(shifted_bytes)
+    n_bits = 8 * len(raw_data.value)
+    k = shift_amount.value
+    if abs(k) >= n_bits:
+        return BuiltinByteString(bytes(len(raw_data.value)))
+    x = int.from_bytes(raw_data.value, "big")
+    x = (x << k) & ((1 << n_bits) - 1) if k >= 0 else x >> -k
+    return BuiltinByteString(x.to_bytes(len(raw_data.value), "big"))
 
 
 def _rotate_bytes(raw_data: BuiltinByteString, shift_amount: BuiltinInteger):
+    """Rotate left (positive amount) or right (negative), keeping the length"""
     _check_int64(shift_amount)
-    # library allows bitops and preserves original len
-    data = BitArray(raw_data.value)
-    if not data:
-        # shifting empty bitstring results in empty bitstring
+    n_bits = 8 * len(raw_data.value)
+    if n_bits == 0:
         return raw_data
-
-    # Perform the left shift if shift > 0
-    if shift_amount.value >= 0:
-        data.rol(shift_amount.value)
-    else:
-        data.ror(-shift_amount.value)
-
-    # Convert the shifted integer back to bytes
-    shifted_bytes = data.bytes
-
-    return BuiltinByteString(shifted_bytes)
+    k = shift_amount.value % n_bits
+    x = int.from_bytes(raw_data.value, "big")
+    x = ((x << k) | (x >> (n_bits - k))) & ((1 << n_bits) - 1)
+    return BuiltinByteString(x.to_bytes(len(raw_data.value), "big"))
 
 
 def _count_set_bits(bytestring: BuiltinByteString):
-    # Convert bytes to a binary string and count '1's
-    return BuiltinInteger(BitArray(bytestring.value).count(1))
+    return BuiltinInteger(int.from_bytes(bytestring.value, "big").bit_count())
 
 
 def _find_first_set_bit(bytestring: BuiltinByteString):

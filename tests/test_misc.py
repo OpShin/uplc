@@ -1,7 +1,6 @@
 import unittest
 from pathlib import Path
 
-import rply.parser
 from parameterized import parameterized
 
 from uplc import *
