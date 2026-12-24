@@ -8,6 +8,7 @@ import unittest
 
 from uplc import parse, dumps, UPLCDialect, eval
 from uplc.cost_model import Budget
+from uplc.protocol_version import NEWEST_PROTOCOL_VERSION, PlutusVersion
 from uplc.transformer.unique_variables import UniqueVariableTransformer
 from uplc.util import NodeTransformer
 from uplc.transformer import unique_variables
@@ -21,6 +22,15 @@ from uplc.optimizer import (
 )
 
 acceptance_test_path = Path(__file__).parent.parent / "examples/acceptance_tests"
+
+# The conformance tests are generated with the newest semantics
+# (newest protocol version and semantics variant, default cost model parameters)
+# and without a budget limit (costs saturate at the maximum 64 bit integer)
+CONFORMANCE_EVAL_KWARGS = dict(
+    protocol_version=NEWEST_PROTOCOL_VERSION,
+    plutus_version=PlutusVersion.PlutusV3,
+    budget=Budget(2**63 - 1, 2**63 - 1),
+)
 
 
 def acceptance_test_dirs():
@@ -82,9 +92,14 @@ class AcceptanceTests(unittest.TestCase):
                 UniqueVariableTransformer().visit(input_parsed)
             )
         except unique_variables.FreeVariableError:
-            # will raise an evaluation error anyways
-            pass
-        comp_res = eval(input_parsed)
+            # the reference implementation rejects free variables before evaluation
+            self.assertIn(
+                output,
+                ("parse error", "parse/decode error"),
+                "Program with free variables should not be accepted",
+            )
+            return
+        comp_res = eval(input_parsed, **CONFORMANCE_EVAL_KWARGS)
         res = comp_res.result
         if not isinstance(res, Exception):
             res = discharge(res)

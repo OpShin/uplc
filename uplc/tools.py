@@ -10,7 +10,15 @@ from .cost_model import (
     default_builtin_cost_model_plutus_v2,
     default_cek_machine_cost_model_plutus_v3,
     default_builtin_cost_model_plutus_v3,
+    default_cek_machine_cost_model,
+    default_builtin_cost_model,
 )
+from .protocol_version import (
+    PlutusVersion,
+    ProtocolVersion,
+    CURRENT_MAINNET_PROTOCOL_VERSION,
+)
+from typing import Optional
 from .optimizer.deduplicate import Deduplicate
 from .optimizer.inline_variables import InlineVariableOptimizer
 from .optimizer.pre_apply_args import ApplyLambdaTransformer
@@ -81,13 +89,34 @@ def eval(
     u: AST,
     *args: AST,
     budget: Budget = default_budget(),
-    cek_machine_cost_model: CekMachineCostModel = default_cek_machine_cost_model_plutus_v3(),
-    builtin_cost_model: BuiltinCostModel = default_builtin_cost_model_plutus_v3(),
+    cek_machine_cost_model: Optional[CekMachineCostModel] = None,
+    builtin_cost_model: Optional[BuiltinCostModel] = None,
+    protocol_version: int = CURRENT_MAINNET_PROTOCOL_VERSION,
+    plutus_version: PlutusVersion = PlutusVersion.PlutusV3,
 ):
     """
     Evaluates the given UPLC program and returns the result
+
+    The semantics (available builtins and Plutus Core versions, case on builtin values,
+    builtin semantics variants and cost models) follow the given protocol version and
+    ledger language (Plutus version). The default cost models are chosen accordingly
+    (see cost_model.default_builtin_cost_model) unless explicitly given.
     """
-    m = Machine(budget, cek_machine_cost_model, builtin_cost_model)
+    if cek_machine_cost_model is None:
+        cek_machine_cost_model = default_cek_machine_cost_model(
+            plutus_version, protocol_version
+        )
+    if builtin_cost_model is None:
+        builtin_cost_model = default_builtin_cost_model(
+            plutus_version, protocol_version
+        )
+    m = Machine(
+        budget,
+        cek_machine_cost_model,
+        builtin_cost_model,
+        protocol_version=protocol_version,
+        plutus_version=plutus_version,
+    )
     if not isinstance(u, Program):
         u = Program((1, 1, 0), u)
     u = apply(u, *args)
@@ -104,11 +133,15 @@ def dumps(u: AST, dialect=UPLCDialect.Plutus):
 def compile(
     x: Program,
     config=DEFAULT_CONFIG,
+    protocol_version: int = CURRENT_MAINNET_PROTOCOL_VERSION,
+    plutus_version: PlutusVersion = PlutusVersion.PlutusV3,
 ) -> Program:
     """
     Returns compiled UPLC code in... UPLC
     This is useful for applying low-level optimizations to the program
     :param x: the program to compile
+    :param protocol_version: the protocol version the program will be evaluated in (relevant for constant folding)
+    :param plutus_version: the ledger language the program will be evaluated in (relevant for constant folding)
     """
     # pre-processing: ensure that the input has unique variable names for later steps
     for step in [
@@ -122,7 +155,9 @@ def compile(
             (
                 PreEvaluationOptimizer(
                     skip_traces=config.constant_folding_keep_traces is None
-                    or config.constant_folding_keep_traces
+                    or config.constant_folding_keep_traces,
+                    protocol_version=protocol_version,
+                    plutus_version=plutus_version,
                 )
                 if config.constant_folding
                 else NoOp()

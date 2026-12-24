@@ -15,13 +15,19 @@ from uplc.compiler_config import (
 )
 from .tools import *
 from .ast import Program, Apply
+from .protocol_version import (
+    PlutusVersion,
+    ProtocolVersion,
+    CURRENT_MAINNET_PROTOCOL_VERSION,
+)
 from .transformer import unique_variables
 from .cost_model import (
     parse_builtin_cost_model,
     parse_cek_machine_cost_model,
     Budget,
-    load_network_config,
-    latest_network_config,
+    params_from_network_config,
+    default_builtin_cost_model,
+    default_cek_machine_cost_model,
     updated_cek_machine_cost_model_from_network_config,
     updated_builtin_cost_model_from_network_config,
 )
@@ -117,8 +123,15 @@ def get_args():
     a.add_argument(
         "--plutus-version",
         default=3,
-        help="Plutus version to use.",
-        choices=[1, 2, 3],
+        help="Plutus version (ledger language) to use.",
+        choices=[1, 2, 3, 4],
+        type=int,
+    )
+    a.add_argument(
+        "--protocol-version",
+        default=int(CURRENT_MAINNET_PROTOCOL_VERSION),
+        help="Major protocol version whose semantics to use (defaults to the current mainnet version).",
+        choices=[int(v) for v in ProtocolVersion],
         type=int,
     )
     for k, v in ARGPARSE_ARGS.items():
@@ -192,7 +205,12 @@ def main():
         print("Parsed successfully.")
         return
 
-    code = compile(code, compiler_config)
+    code = compile(
+        code,
+        compiler_config,
+        protocol_version=ProtocolVersion(args.protocol_version),
+        plutus_version=PlutusVersion(f"PlutusV{args.plutus_version}"),
+    )
 
     # Apply CLI parameters to code (i.e. to parameterize a parameterized contract)
     # UPLC lambdas may only take one argument at a time, so we evaluate by repeatedly applying
@@ -251,28 +269,32 @@ def main():
         return
     if command == Command.eval:
         print("Starting execution")
+        plutus_version = PlutusVersion(f"PlutusV{args.plutus_version}")
+        protocol_version = ProtocolVersion(args.protocol_version)
         if args.builtin_cost_model_file is not None:
             with open(args.builtin_cost_model_file, "r") as fp:
                 builtin_cost_model = parse_builtin_cost_model(json.load(fp))
         else:
-            builtin_cost_model = default_builtin_cost_model_plutus_v2()
+            builtin_cost_model = default_builtin_cost_model(
+                plutus_version, protocol_version
+            )
         if args.cek_machine_cost_model_file is not None:
             with open(args.cek_machine_cost_model_file, "r") as fp:
                 cek_machine_cost_model = parse_cek_machine_cost_model(json.load(fp))
         else:
-            cek_machine_cost_model = default_cek_machine_cost_model_plutus_v2()
+            cek_machine_cost_model = default_cek_machine_cost_model(
+                plutus_version, protocol_version
+            )
         if args.cost_model_network_config is not None:
             with open(args.cost_model_network_config, "r") as fp:
-                network_config = load_network_config(json.load(fp))
-        else:
-            network_config = latest_network_config()
-        network_config = network_config[f"PlutusV{args.plutus_version}"]
-        cek_machine_cost_model = updated_cek_machine_cost_model_from_network_config(
-            cek_machine_cost_model, network_config
-        )
-        builtin_cost_model = updated_builtin_cost_model_from_network_config(
-            builtin_cost_model, network_config
-        )
+                network_config = json.load(fp)[plutus_version.value]
+            params = params_from_network_config(plutus_version, network_config)
+            cek_machine_cost_model = updated_cek_machine_cost_model_from_network_config(
+                cek_machine_cost_model, params
+            )
+            builtin_cost_model = updated_builtin_cost_model_from_network_config(
+                builtin_cost_model, params
+            )
         budget = default_budget()
         if args.eval_cpu_budget:
             budget.cpu = args.eval_cpu_budget
@@ -283,6 +305,8 @@ def main():
             budget=budget,
             cek_machine_cost_model=cek_machine_cost_model,
             builtin_cost_model=builtin_cost_model,
+            protocol_version=protocol_version,
+            plutus_version=plutus_version,
         )
         print("-------LOGS-------")
         if ret.logs:

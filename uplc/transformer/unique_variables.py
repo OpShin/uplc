@@ -1,6 +1,6 @@
 from copy import copy
 
-from ..util import NodeTransformer
+from ..util import NodeTransformer, NodeVisitor
 from ..ast import *
 
 
@@ -8,20 +8,65 @@ class FreeVariableError(ValueError):
     pass
 
 
-class UniqueVariableTransformer(NodeTransformer):
+class VariableNames(NodeVisitor):
+    """Collects the names of all variables occurring in a term"""
+
     def __init__(self):
+        self.names = set()
+
+    def visit_Variable(self, node: Variable):
+        self.names.add(node.name)
+
+
+class UniqueVariableTransformer(NodeTransformer):
+    def __init__(self, allow_free_in_case_constr: bool = False):
+        """
+        :param allow_free_in_case_constr: Do not raise for free variables inside case and constr terms
+            (emulates the scope check before protocol version 12). They keep their name
+            (bound variables are renamed to names that do not occur in the term) and fail when evaluated.
+        """
         self.scopes = []
         self.count = 0
+        self.allow_free_in_case_constr = allow_free_in_case_constr
+        self.case_constr_depth = 0
+        self.reserved_names = None
+
+    def visit(self, node: AST):
+        if self.reserved_names is None:
+            # top level call: free variables may keep their names, so fresh names must avoid them
+            self.reserved_names = set()
+            if self.allow_free_in_case_constr:
+                collector = VariableNames()
+                collector.visit(node)
+                self.reserved_names = collector.names
+        return super().visit(node)
 
     def get_map(self, name: str):
         for orig, remap in reversed(self.scopes):
             if orig == name:
                 return remap
+        if self.allow_free_in_case_constr and self.case_constr_depth > 0:
+            return name
         raise FreeVariableError(f"Variable {name} is never assigned")
+
+    def visit_Case(self, node: Case):
+        self.case_constr_depth += 1
+        res = self.generic_visit(node)
+        self.case_constr_depth -= 1
+        return res
+
+    def visit_Constr(self, node: Constr):
+        self.case_constr_depth += 1
+        res = self.generic_visit(node)
+        self.case_constr_depth -= 1
+        return res
 
     def push_map(self, name: str):
         new_name = f"v{self.count}"
         self.count += 1
+        while new_name in self.reserved_names:
+            new_name = f"v{self.count}"
+            self.count += 1
         self.scopes.append((name, new_name))
         return new_name
 

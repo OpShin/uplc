@@ -30,7 +30,8 @@ from .ast import (
 
 PLUTUS_V2 = (1, 0, 0)
 PLUTUS_V3 = (1, 1, 0)
-PLUTUS_VERSIONS = {PLUTUS_V2, PLUTUS_V3}
+PLUTUS_CORE_1_2_0 = (1, 2, 0)  # case on data
+PLUTUS_VERSIONS = {PLUTUS_V2, PLUTUS_V3, PLUTUS_CORE_1_2_0}
 
 MAX_CONSTR_TAG = 2**64 - 1
 
