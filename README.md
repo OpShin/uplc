@@ -10,7 +10,7 @@ This is a basic library to support creating and manipulating programs written in
 
 ## Installation
 
-Install Python 3.9 or higher and make sure you have `pip` installed.
+Install Python 3.10 or higher and make sure you have `pip` installed.
 Then run
 
 ```bash
