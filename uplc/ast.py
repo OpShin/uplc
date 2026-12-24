@@ -1452,8 +1452,18 @@ def _MkCons(x, xs):
 
 def _MapData(x):
     assert isinstance(x, BuiltinList), "Can only map over a list"
-    assert isinstance(x.sample_value, BuiltinPair), "Can only map over a list of pairs"
+    assert (
+        isinstance(x.sample_value, BuiltinPair)
+        and isinstance(x.sample_value.l_value, PlutusData)
+        and isinstance(x.sample_value.r_value, PlutusData)
+    ), "mapData expects a list of pairs of data"
     return PlutusMap([(p.l_value, p.r_value) for p in x.values])
+
+
+def _data_list(x: BuiltinList) -> List["PlutusData"]:
+    """The elements of a list of data (the argument type is [Data])"""
+    assert isinstance(x.sample_value, PlutusData), "Expected a list of data"
+    return x.values
 
 
 def _int_to_bytestring_endianness(
@@ -1877,10 +1887,10 @@ BuiltInFunEvalMap = {
     ),
     BuiltInFun.ChooseData: _ChooseData,
     BuiltInFun.ConstrData: typechecked(BuiltinInteger, BuiltinList)(
-        lambda x, y: PlutusConstr(x.value, y.values)
+        lambda x, y: PlutusConstr(x.value, _data_list(y))
     ),
     BuiltInFun.MapData: _MapData,
-    BuiltInFun.ListData: typechecked(BuiltinList)(lambda x: PlutusList(x.values)),
+    BuiltInFun.ListData: typechecked(BuiltinList)(lambda x: PlutusList(_data_list(x))),
     BuiltInFun.IData: typechecked(BuiltinInteger)(lambda x: PlutusInteger(x.value)),
     BuiltInFun.BData: single_bytestring(lambda x: PlutusByteString(x.value)),
     BuiltInFun.UnConstrData: single_data_constr(

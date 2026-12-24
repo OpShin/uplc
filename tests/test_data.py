@@ -81,3 +81,13 @@ class PlutusDataTest(unittest.TestCase):
             data_from_cbor(bytes.fromhex("5841") + bytes(65))
         with self.assertRaises(ValueError):
             data_from_cbor(bytes.fromhex("01ff"))
+
+    def test_data_builtins_reject_non_data_lists(self):
+        # the argument types are [(Data, Data)] / [Data], other element types fail when unlifting
+        for src in (
+            "[(builtin mapData) (con (list (pair unit unit)) [((), ())])]",
+            "[(builtin listData) (con (list unit) [()])]",
+            "[(builtin listData) (con (list unit) [])]",
+            "[[(builtin constrData) (con integer 0)] (con (list integer) [1])]",
+        ):
+            self.assertIsInstance(run(src), Exception, src)
