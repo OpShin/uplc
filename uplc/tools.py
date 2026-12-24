@@ -1,5 +1,4 @@
 import cbor2
-import rply.errors
 
 from .compiler_config import DEFAULT_CONFIG
 from .cost_model import (
@@ -12,13 +11,12 @@ from .cost_model import (
     default_cek_machine_cost_model_plutus_v3,
     default_builtin_cost_model_plutus_v3,
 )
-from .lexer import strip_comments, Lexer
 from .optimizer.deduplicate import Deduplicate
 from .optimizer.inline_variables import InlineVariableOptimizer
 from .optimizer.pre_apply_args import ApplyLambdaTransformer
 from .optimizer.pre_evaluation import PreEvaluationOptimizer
 from .optimizer.remove_force_delay import ForceDelayRemover
-from .parser import Parser
+from .parser import ParseError, parse_program
 from .machine import Machine
 from .ast import AST, UPLCDialect, Program, plutus_cbor_dumps, PlutusByteString, Apply
 from .flat_encoder import FlatEncodingVisitor
@@ -53,28 +51,16 @@ def parse(s: str, filename=None):
     """
     Parses the given UPLC program and returns the AST
     """
-    s = strip_comments(s)
-    l = Lexer().get_lexer()
-    p = Parser().get_parser()
     try:
-        tks = l.lex(s)
-        program = p.parse(tks)
-        PlutusVersionEnforcer().visit(program)
-    except rply.errors.LexingError as e:
-        source = s.splitlines()[e.source_pos.lineno - 1]
+        program = parse_program(s)
+    except ParseError as e:
+        lineno = s.count("\n", 0, e.pos) + 1
+        line_start = s.rfind("\n", 0, e.pos) + 1
+        line_end = s.find("\n", e.pos)
+        source = s[line_start : len(s) if line_end == -1 else line_end]
         raise SyntaxError(
-            f"Lexing failed, invalid token: {e.message}",
-            (filename, e.source_pos.lineno, e.source_pos.colno, source),
-        ) from None
-    except rply.errors.ParsingError as e:
-        source = s.splitlines()[e.source_pos.lineno - 1] if s else ""
-        raise SyntaxError(
-            f"Parsing failed, invalid production: {e.message}",
-            (filename, e.source_pos.lineno, e.source_pos.colno, source),
-        ) from None
-    except UnsupportedTerm as e:
-        raise SyntaxError(
-            f"Parsing failed, unsupported term: {e.message}",
+            f"Parsing failed: {e.message}",
+            (filename, lineno, e.pos - line_start + 1, source),
         ) from None
     return program
 
