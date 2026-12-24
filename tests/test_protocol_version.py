@@ -30,6 +30,16 @@ def assert_fails(test: unittest.TestCase, res):
 
 
 class ProtocolVersionTest(unittest.TestCase):
+
+    def assertEqual(self, first, second, msg=None):
+        # == on builtin constants returns a (always truthy) BuiltinBool, compare type and value instead
+        if isinstance(first, BuiltinInteger) and isinstance(second, BuiltinInteger):
+            # repr of huge integers exceeds the int to str conversion limit
+            return super().assertEqual(first.value, second.value, msg)
+        if isinstance(first, AST) or isinstance(second, AST):
+            return super().assertEqual(repr(first), repr(second), msg)
+        return super().assertEqual(first, second, msg)
+
     @parameterized.expand(
         [
             (LL.PlutusV1, PV.PLOMIN, SemanticsVariant.B),

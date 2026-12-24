@@ -550,7 +550,7 @@ class Parser:
             tag = self.con_integer()
             return PlutusConstr(tag, self.con_list(self.con_data))
         if self.try_symbol("Map"):
-            return PlutusMap(dict(self.con_list(self.con_data_pair)))
+            return PlutusMap(self.con_list(self.con_data_pair))
         if self.try_symbol("List"):
             return PlutusList(self.con_list(self.con_data))
         if self.try_symbol("I"):
