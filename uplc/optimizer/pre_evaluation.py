@@ -1,5 +1,6 @@
 from ..util import NodeTransformer, NodeVisitor
 from ..ast import *
+from ..flat_encoder import flat_encodable
 from ..protocol_version import (
     PlutusVersion,
     CURRENT_MAINNET_PROTOCOL_VERSION,
@@ -71,8 +72,10 @@ class PreEvaluationOptimizer(NodeTransformer):
         except Exception as e:
             nc = node
         else:
-            if isinstance(nc, Exception) or not any(
-                isinstance(nc, cfr) for cfr in _CONSTANT_FINAL_RESULTS
+            if (
+                isinstance(nc, Exception)
+                or not any(isinstance(nc, cfr) for cfr in _CONSTANT_FINAL_RESULTS)
+                or not flat_encodable(nc)
             ):
                 nc = node
         return super().generic_visit(nc)

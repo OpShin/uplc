@@ -1,4 +1,6 @@
 import unittest
+
+import cbor2
 from pathlib import Path
 
 from parameterized import parameterized
@@ -2138,6 +2140,59 @@ class MiscTest(unittest.TestCase):
     )
     def test_new_builtin_flat_tags(self, builtin, tag):
         self.assertEqual(builtin.value, tag)
+
+    @parameterized.expand(
+        [
+            # version 1.1.0 | term tag 0100 | types 1 0111 1 0101 1 <tag> 0 | value 0 | pad
+            ("bls12_381_G1_element", "460101004bd721"),
+            ("bls12_381_G2_element", "460101004bd741"),
+            ("bls12_381_mlresult", "460101004bd761"),
+        ]
+    )
+    def test_flat_bls_type_tags(self, typ, expected):
+        # the BLS12-381 types have type tags 9, 10 and 11, so empty lists of them can be encoded
+        p = parse(f"(program 1.1.0 (con (list {typ}) []))")
+        self.assertEqual(flatten(p).hex(), expected)
+        self.assertEqual(dumps(unflatten(flatten(p))), dumps(p))
+
+    def test_flat_bls_element_encoding_fails(self):
+        g1 = BuiltinBLS12381G1Element(BlstP1Element())
+        for c in (
+            g1,
+            BuiltinList([g1]),
+            BuiltinPair(BuiltinInteger(0), g1),
+            BuiltinBLS12381G2Element(BlstP2Element()),
+            BuiltinBLS12381Mlresult(BlstFP12Element()),
+        ):
+            with self.assertRaises(ValueError):
+                flatten(Program((1, 1, 0), c))
+
+    @parameterized.expand(
+        [
+            # a bls12_381_G1_element constant: types 1 1001 0
+            ("constant", "0101004c81"),
+            # a list with one bls12_381_G1_element: types 1 0111 1 0101 1 1001 0, value 1 ...
+            ("list element", "0101004bd729"),
+        ]
+    )
+    def test_flat_bls_element_decoding_fails(self, _, raw):
+        with self.assertRaises(ValueError):
+            unflatten(cbor2.dumps(bytes.fromhex(raw)))
+
+    def test_pre_evaluation_keeps_bls_elements_unevaluated(self):
+        # BLS12-381 elements can not be serialized, so they must not be folded into constants
+        g1 = "97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb"
+        p = parse(
+            f"(program 1.1.0 (lam x [(builtin bls12_381_G1_compress) [[(builtin bls12_381_G1_add) [(builtin bls12_381_G1_uncompress) (con bytestring #{g1})]] [(builtin bls12_381_G1_uncompress) x]]]))"
+        )
+        opt = pre_evaluation.PreEvaluationOptimizer().visit(p)
+        self.assertEqual(dumps(unflatten(flatten(opt))), dumps(unflatten(flatten(p))))
+        # serializable results are still folded
+        p = parse(
+            f"(program 1.1.0 [(builtin bls12_381_G1_compress) [(builtin bls12_381_G1_uncompress) (con bytestring #{g1})]])"
+        )
+        opt = pre_evaluation.PreEvaluationOptimizer().visit(p)
+        self.assertEqual(dumps(opt.term), f"(con bytestring #{g1})")
 
     def test_case_on_array_fails(self):
         program = parse("(program 1.1.0 (case (con (array integer) [1]) (lam x x)))")
