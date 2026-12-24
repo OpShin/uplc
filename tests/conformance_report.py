@@ -17,6 +17,9 @@ from uplc import parse, dumps, UPLCDialect, eval
 from uplc.cost_model import Budget
 from uplc.transformer import unique_variables
 
+# older upstream test cases use "parse error"
+PARSE_ERRORS = ("parse error", "parse/decode error")
+
 ROOT = Path(__file__).parent.parent / "examples" / "acceptance_tests"
 
 
@@ -37,10 +40,10 @@ def check(dirpath):
     try:
         program = parse(src)
     except Exception as e:
-        if expected == "parse error":
+        if expected in PARSE_ERRORS:
             return None
         return f"parse: {type(e).__name__}: {str(e)[:60]}"
-    if expected == "parse error":
+    if expected in PARSE_ERRORS:
         return "parse: accepted but should fail"
     res = eval(program)
     if isinstance(res.result, Exception):
@@ -89,7 +92,9 @@ def main():
         rows.append(
             [len(ds), reason, ", ".join(f"{g}({n})" for g, n in groups.most_common(8))]
         )
-    print(tabulate(rows, headers=["n", "reason", "groups"], maxcolwidths=[None, 50, 90]))
+    print(
+        tabulate(rows, headers=["n", "reason", "groups"], maxcolwidths=[None, 50, 90])
+    )
     n_fail = sum(len(v) for v in by_reason.values())
     print(f"summary: {len(dirs) - n_fail} passed, {n_fail} failed")
 

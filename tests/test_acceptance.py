@@ -70,8 +70,10 @@ class AcceptanceTests(unittest.TestCase):
         try:
             input_parsed = parse(input, filename=input_file_path)
         except Exception:
-            self.assertEqual(
-                "parse error", output, "Parsing program failed unexpectedly"
+            self.assertIn(
+                output,
+                ("parse error", "parse/decode error"),
+                "Parsing program failed unexpectedly",
             )
             return
         try:
@@ -90,7 +92,7 @@ class AcceptanceTests(unittest.TestCase):
             return
         self.assertNotIn(
             output,
-            ("parse error", "evaluation failure"),
+            ("parse error", "parse/decode error", "evaluation failure"),
             "Program parsed and evaluated but should have thrown error",
         )
         output_parsed = parse(output, filename=output_file_path).term

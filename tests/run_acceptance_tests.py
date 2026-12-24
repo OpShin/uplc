@@ -39,7 +39,10 @@ def run_acceptance_test(dirpath, log=False):
     try:
         input_parsed = parse(input, filename=input_file_path)
     except Exception:
-        assert "parse error" == output, "Parsing program failed unexpectedly"
+        assert output in (
+            "parse error",
+            "parse/decode error",
+        ), "Parsing program failed unexpectedly"
         return
     comp_res = eval(input_parsed)
     res = comp_res.result
@@ -54,6 +57,7 @@ def run_acceptance_test(dirpath, log=False):
         return
     assert output not in (
         "parse error",
+        "parse/decode error",
         "evaluation failure",
     ), "Program parsed and evaluated but should have thrown error"
     output_parsed = parse(output, filename=output_file_path).term
