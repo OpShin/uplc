@@ -5,7 +5,6 @@ import pathlib
 import sys
 
 import cbor2
-import pycardano
 
 from uplc.compiler_config import (
     DEFAULT_CONFIG,
@@ -234,6 +233,9 @@ def main():
         target_dir.mkdir(exist_ok=True, parents=True)
         cbor_bytes = flatten(code)
         cbor_hex = cbor_bytes.hex()
+        # pycardano is only needed for building (imported lazily, so the rest works without it)
+        import pycardano
+
         # create cbor file for use with pycardano/lucid
         with (target_dir / "script.cbor").open("w") as fp:
             fp.write(cbor_hex)
