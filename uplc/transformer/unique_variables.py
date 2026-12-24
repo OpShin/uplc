@@ -9,15 +9,36 @@ class FreeVariableError(ValueError):
 
 
 class UniqueVariableTransformer(NodeTransformer):
-    def __init__(self):
+    def __init__(self, allow_free_in_case_constr: bool = False):
+        """
+        :param allow_free_in_case_constr: Do not raise for free variables inside case and constr terms
+            (emulates the scope check before protocol version 12). They are renamed such that
+            they never clash with bound variables and fail when evaluated.
+        """
         self.scopes = []
         self.count = 0
+        self.allow_free_in_case_constr = allow_free_in_case_constr
+        self.case_constr_depth = 0
 
     def get_map(self, name: str):
         for orig, remap in reversed(self.scopes):
             if orig == name:
                 return remap
+        if self.allow_free_in_case_constr and self.case_constr_depth > 0:
+            return f"free:{name}"
         raise FreeVariableError(f"Variable {name} is never assigned")
+
+    def visit_Case(self, node: Case):
+        self.case_constr_depth += 1
+        res = self.generic_visit(node)
+        self.case_constr_depth -= 1
+        return res
+
+    def visit_Constr(self, node: Constr):
+        self.case_constr_depth += 1
+        res = self.generic_visit(node)
+        self.case_constr_depth -= 1
+        return res
 
     def push_map(self, name: str):
         new_name = f"v{self.count}"

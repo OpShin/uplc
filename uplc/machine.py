@@ -8,6 +8,28 @@ from dataclasses import replace
 from .ast import *
 from .transformer.unique_variables import UniqueVariableTransformer, FreeVariableError
 from .cost_model import CekMachineCostModel, BuiltinCostModel, CekOp, Budget
+from .protocol_version import (
+    PlutusVersion,
+    ProtocolVersion,
+    CURRENT_MAINNET_PROTOCOL_VERSION,
+    Caser,
+    semantics_variant,
+    caser,
+    builtins_available,
+    plc_versions_available,
+    ledger_language_available,
+    full_scope_check,
+    INTEGER_BOUNDED_VARIANTS,
+    INTEGER_BOUNDED_ARGUMENTS,
+    BYTESTRING_BOUNDED_ARGUMENTS,
+    MIN_BOUND_INTEGER,
+    MAX_BOUND_INTEGER,
+    MAX_BOUND_BYTESTRING,
+    CONS_BYTESTRING_MOD_256_VARIANTS,
+    STRING_BYTE_LENGTH_COSTING_VARIANTS,
+    STRING_COSTED_BUILTINS,
+)
+from .util import NodeVisitor
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -53,8 +75,37 @@ def transfer_arg_stack(args: List[AST], context: Context) -> Context:
     return transfer_arg_stack(args[:-1], FrameApplyFunArg(args[-1], context))
 
 
-def case_builtin(value: AST, branches: List[AST]):
+class UsedBuiltins(NodeVisitor):
+    def __init__(self):
+        self.builtins = set()
+
+    def visit_ForcedBuiltIn(self, node: ForcedBuiltIn):
+        self.builtins.add(node.builtin)
+        for a in node.bound_arguments:
+            self.visit(a)
+
+    def visit_BuiltIn(self, node: BuiltIn):
+        self.visit_ForcedBuiltIn(node)
+
+
+def case_builtin(value: AST, branches: List[AST], case_mode: Caser):
+    if case_mode == Caser.Unavailable:
+        raise RuntimeError(
+            "'case' on values of built-in types is not supported in this protocol version"
+        )
     n_branches = len(branches)
+    if isinstance(value, PlutusData):
+        if case_mode != Caser.WithData:
+            raise RuntimeError("Casing on data is not supported")
+        if not isinstance(value, PlutusConstr):
+            raise RuntimeError("Casing on data only supports Data.Constr values")
+        if 0 <= value.constructor < n_branches:
+            return branches[value.constructor], [
+                BuiltinList(value.fields, PlutusData())
+            ]
+        raise RuntimeError(
+            f"Case on data constr {value.constructor} out of bounds for {n_branches} branches"
+        )
     if isinstance(value, BuiltinUnit):
         if n_branches == 1:
             return branches[0], []
@@ -105,12 +156,24 @@ class Machine:
         cek_machine_cost_model: CekMachineCostModel,
         builtin_cost_model: BuiltinCostModel,
         slippage: int = 5,
+        protocol_version: int = CURRENT_MAINNET_PROTOCOL_VERSION,
+        plutus_version: PlutusVersion = PlutusVersion.PlutusV3,
     ):
+        """
+        :param protocol_version: The major protocol version whose semantics to emulate
+        :param plutus_version: The ledger language whose semantics to emulate
+        Note that the cost models need to be chosen accordingly by the caller
+        (see cost_model.default_builtin_cost_model)
+        """
         self.budget = budget
         self.unbudgeted_steps = defaultdict(int)
         self.cek_machine_cost_model = cek_machine_cost_model
         self.builtin_cost_model = builtin_cost_model
         self.slippage = slippage
+        self.protocol_version = protocol_version
+        self.plutus_version = plutus_version
+        self.semantics_variant = semantics_variant(plutus_version, protocol_version)
+        self.available_builtins = builtins_available(plutus_version, protocol_version)
 
     # Cost methods
 
@@ -136,15 +199,41 @@ class Machine:
 
     # Compute methods
 
+    def check_program(self, program: Program):
+        """Checks performed before evaluation, raises a RuntimeError if the program is not admissible"""
+        if not ledger_language_available(self.plutus_version, self.protocol_version):
+            raise RuntimeError(
+                f"{self.plutus_version.value} is not available in protocol version {self.protocol_version}"
+            )
+        if tuple(program.version) not in plc_versions_available(
+            self.plutus_version, self.protocol_version
+        ):
+            raise RuntimeError(
+                f"Plutus Core version {'.'.join(map(str, program.version))} is not available "
+                f"for {self.plutus_version.value} in protocol version {self.protocol_version}"
+            )
+        used = UsedBuiltins()
+        used.visit(program.term)
+        for b in used.builtins:
+            if b.name not in self.available_builtins:
+                raise RuntimeError(
+                    f"Builtin {b.name} is not available for {self.plutus_version.value} "
+                    f"in protocol version {self.protocol_version}"
+                )
+
     def eval(self, program: Program):
         try:
-            program = UniqueVariableTransformer().visit(program)
-        except FreeVariableError as e:
+            self.check_program(program)
+            program = UniqueVariableTransformer(
+                allow_free_in_case_constr=not full_scope_check(self.protocol_version)
+            ).visit(program)
+        except (FreeVariableError, RuntimeError) as e:
             return ComputationResult(
                 e,
                 [],
                 Budget(0, 0),
             )
+        self.case_mode = caser(self.protocol_version, tuple(program.version))
         self.remaining_budget = copy.copy(self.budget)
         self.logs = []
         stack = [
@@ -215,13 +304,10 @@ class Machine:
                 term.f,
             )
         elif isinstance(term, Variable):
-            try:
-                return Return(context, state[term.name])
-            except KeyError as e:
-                _LOGGER.error(
-                    f"Access to uninitialized variable {term.name} in {term.dumps()}"
-                )
-                raise e
+            if term.name not in state:
+                # only possible for free variables that are not detected before evaluation
+                raise RuntimeError(f"Access to free variable {term.name}")
+            return Return(context, state[term.name])
         elif isinstance(term, Constr):
             if term.fields:
                 return Compute(
@@ -296,13 +382,48 @@ class Machine:
                     raise RuntimeError("No branch provided for constr tag") from None
                 fields = value.fields
             else:
-                branch, fields = case_builtin(value, context.branches)
+                branch, fields = case_builtin(value, context.branches, self.case_mode)
             return Compute(
                 transfer_arg_stack(fields, context.ctx),
                 context.env,
                 branch,
             )
         raise NotImplementedError(f"Invalid context to return compute: {context}")
+
+    def check_builtin_arguments(self, builtin: BuiltInFun, arguments: List[AST]):
+        """Argument bounds that depend on the semantics variant (CInteger, CByteString)"""
+        if self.semantics_variant in INTEGER_BOUNDED_VARIANTS:
+            for i in INTEGER_BOUNDED_ARGUMENTS.get(builtin.name, ()):
+                arg = arguments[i]
+                if isinstance(arg, BuiltinInteger) and not (
+                    MIN_BOUND_INTEGER <= arg.value <= MAX_BOUND_INTEGER
+                ):
+                    raise RuntimeError(f"Integer out of bounds in {builtin.name}")
+        for i in BYTESTRING_BOUNDED_ARGUMENTS.get(builtin.name, ()):
+            arg = arguments[i]
+            if (
+                isinstance(arg, BuiltinByteString)
+                and len(arg.value) > MAX_BOUND_BYTESTRING
+            ):
+                raise RuntimeError(f"ByteString overflow in {builtin.name}")
+
+    def builtin_argument_sizes(self, builtin: BuiltInFun, arguments: List[AST]):
+        """The sizes of the arguments as seen by the costing function"""
+        if builtin in BuiltInFunArgSizeMap:
+            return BuiltInFunArgSizeMap[builtin](arguments)
+        if (
+            builtin.name in STRING_COSTED_BUILTINS
+            and self.semantics_variant in STRING_BYTE_LENGTH_COSTING_VARIANTS
+        ):
+            return [
+                (
+                    len(arg.value.encode("utf8")) // 4
+                    if isinstance(arg, BuiltinString)
+                    else arg.ex_mem()
+                )
+                for arg in arguments
+            ]
+        return [arg.ex_mem() for arg in arguments]
 
     def apply_evaluate(self, context, function, argument):
         if isinstance(function, BoundStateLambda):
@@ -317,13 +438,20 @@ class Machine:
             if function.applied_forces == needs_forces:
                 if eval_fun.__code__.co_argcount == len(function.bound_arguments) + 1:
                     arguments = [*function.bound_arguments, argument]
+                    self.check_builtin_arguments(function.builtin, arguments)
                     cost = budget_cost_of_op_on_model(
                         self.builtin_cost_model,
                         function.builtin,
-                        *(arg.ex_mem() for arg in arguments),
+                        *self.builtin_argument_sizes(function.builtin, arguments),
                         values=arguments,
                     )
                     self.spend_budget(cost)
+                    if (
+                        function.builtin == BuiltInFun.ConsByteString
+                        and self.semantics_variant in CONS_BYTESTRING_MOD_256_VARIANTS
+                        and isinstance(arguments[0], BuiltinInteger)
+                    ):
+                        arguments[0] = BuiltinInteger(arguments[0].value % 256)
                     if function.builtin == BuiltInFun.Trace:
                         # Hack to add this side effect to the machine
                         self.logs.append(arguments[0].value)

@@ -11,9 +11,13 @@ from enum import Enum
 
 
 from .ast import BuiltInFun, AST
-
-# 30000000 appears to be default (see https://github.com/aiken-lang/aiken/blob/e1d46fa8f063445da8c0372e3c031c8a11ad0b14/crates/uplc/src/machine/cost_model.rs#L3376)
-DEFAULT_COST_COEFF = 30000000000
+from .protocol_version import (
+    PlutusVersion,
+    semantics_variant,
+    COST_MODEL_FILE_FOR_VARIANT,
+    CURRENT_MAINNET_PROTOCOL_VERSION,
+    ledger_language_available,
+)
 
 
 class BudgetMode(Enum):
@@ -78,24 +82,20 @@ class Budget:
         return self.cpu < 0 or self.memory < 0
 
 
+# Costing functions
+# See plutus-core/plutus-core/src/PlutusCore/Evaluation/Machine/CostingFun/Core.hs
+# Each costing function receives the sizes of the builtin arguments (x, y, z, u, ...)
+# in the order of the arguments.
+
+
 class CostingFun:
     def cost(self, *memories: int, values: List[AST] = ()) -> int:
         raise NotImplementedError("Abstract cost not implemented")
 
     @classmethod
-    def from_arguments(cls, arguments: Union[Dict[str, Any]]):
+    def from_arguments(cls, arguments: Union[Dict[str, Any], int]):
         """Parses the arguments of the Plutus Core cost model description"""
-        if isinstance(arguments, int):
-            return ConstantCost.from_arguments(arguments)
-        if "intercept" in arguments and "slope" in arguments and len(arguments) == 2:
-            return LinearCost(arguments["intercept"], arguments["slope"])
-        raise NotImplementedError("Cost model unknown")
-
-    def update_from_network_config(
-        self, network_config: Dict[str, int], prefix: str = ""
-    ):
-        """Updates the cost model from the network configuration"""
-        raise NotImplementedError("Base model can not update")
+        return cls(**arguments)
 
 
 @dataclasses.dataclass
@@ -109,275 +109,134 @@ class ConstantCost(CostingFun):
     def from_arguments(cls, arguments: int):
         return cls(arguments)
 
-    def update_from_network_config(
-        self, network_config: Dict[str, int], prefix: str = ""
-    ):
-        self.constant = network_config.get(f"{prefix}-arguments", DEFAULT_COST_COEFF)
-
 
 @dataclasses.dataclass
 class LinearCost(CostingFun):
+    """intercept + slope * size, where size is selected from the arguments by the subclass"""
+
     intercept: int = 0
     slope: int = 0
 
+    def size(self, memories) -> int:
+        raise NotImplementedError()
+
     def cost(self, *memories: int, values=()) -> int:
-        return self.intercept + self.slope * memories[0]
-
-    @classmethod
-    def from_arguments(cls, arguments: Dict[str, int]):
-        return cls(**arguments)
-
-    def update_from_network_config(
-        self, network_config: Dict[str, int], prefix: str = ""
-    ):
-        self.intercept = network_config.get(
-            f"{prefix}-arguments-intercept", DEFAULT_COST_COEFF
-        )
-        self.slope = network_config.get(f"{prefix}-arguments-slope", DEFAULT_COST_COEFF)
+        return self.intercept + self.slope * self.size(memories)
 
 
-@dataclasses.dataclass
-class Derived(CostingFun):
-    model: CostingFun
-
-    @classmethod
-    def from_arguments(cls, arguments: Union[Dict[str, Any]]):
-        return cls(CostingFun.from_arguments(arguments))
-
-    def update_from_network_config(
-        self, network_config: Dict[str, int], prefix: str = ""
-    ):
-        self.model.update_from_network_config(network_config, prefix)
+class LinearInX(LinearCost):
+    def size(self, memories):
+        return memories[0]
 
 
-@dataclasses.dataclass
-class LinearInX(Derived):
-    def cost(self, *memories: int, values=()) -> int:
-        return self.model.cost(memories[0])
+class LinearInY(LinearCost):
+    def size(self, memories):
+        return memories[1]
 
 
-@dataclasses.dataclass
-class LinearInY(Derived):
-    def cost(self, *memories: int, values=()) -> int:
-        return self.model.cost(memories[1])
+class LinearInZ(LinearCost):
+    def size(self, memories):
+        return memories[2]
 
 
-@dataclasses.dataclass
-class LinearInMaxYz(Derived):
-    def cost(self, *memories: int, values=()) -> int:
-        return self.model.cost(max(memories[1], memories[2]))
+class LinearInU(LinearCost):
+    def size(self, memories):
+        return memories[3]
 
 
-@dataclasses.dataclass
-class LiteralInX(Derived):
-    def cost(self, *memories: int, values=()) -> int:
-        return self.model.cost(values[0].literal_cost())
+class AddedSizes(LinearCost):
+    def size(self, memories):
+        return sum(memories)
+
+
+class MultipliedSizes(LinearCost):
+    def size(self, memories):
+        return math.prod(memories)
+
+
+class MinSize(LinearCost):
+    def size(self, memories):
+        return min(memories)
+
+
+class MaxSize(LinearCost):
+    def size(self, memories):
+        return max(memories)
+
+
+class LinearInMaxYz(LinearCost):
+    def size(self, memories):
+        return max(memories[1], memories[2])
 
 
 @dataclasses.dataclass
-class LinearInZ(Derived):
-    def cost(self, *memories: int, values=()) -> int:
-        return self.model.cost(memories[2])
-
-
-@dataclasses.dataclass
-class AddedSizes(Derived):
-    def cost(self, *memories: int, values=()) -> int:
-        return self.model.cost(sum(memories))
-
-
-@dataclasses.dataclass
-class SubtractedSizes(Derived):
+class SubtractedSizes(LinearCost):
     minimum: int = 0
 
-    def cost(self, *memories: int, values=()) -> int:
-        return self.model.cost(max(memories[0] - memories[1], self.minimum))
-
-    @classmethod
-    def from_arguments(cls, arguments: Union[Dict[str, Any]]):
-        min = arguments.get("minimum", DEFAULT_COST_COEFF)
-        if "minimum" in arguments:
-            del arguments["minimum"]
-        return cls(
-            CostingFun.from_arguments(arguments),
-            min,
-        )
-
-    def update_from_network_config(
-        self, network_config: Dict[str, int], prefix: str = ""
-    ):
-        self.model.update_from_network_config(network_config, prefix)
-        self.minimum = network_config.get(
-            f"{prefix}-arguments-minimum", DEFAULT_COST_COEFF
-        )
+    def size(self, memories):
+        return max(memories[0] - memories[1], self.minimum)
 
 
 @dataclasses.dataclass
-class MultipliedSizes(Derived):
-    def cost(self, *memories: int, values=()) -> int:
-        return self.model.cost(math.prod(memories))
+class LinearInY2(LinearCost):
+    # parsed but ignored by the reference implementation
+    minimum: int = 0
+
+    def size(self, memories):
+        return memories[1]
 
 
 @dataclasses.dataclass
-class MinSize(Derived):
+class TwoVariableLinearCost(CostingFun):
+    intercept: int = 0
+    slope1: int = 0
+    slope2: int = 0
+
+
+class LinearInXAndY(TwoVariableLinearCost):
     def cost(self, *memories: int, values=()) -> int:
-        return self.model.cost(min(memories))
+        return self.intercept + self.slope1 * memories[0] + self.slope2 * memories[1]
+
+
+class LinearInYAndZ(TwoVariableLinearCost):
+    def cost(self, *memories: int, values=()) -> int:
+        return self.intercept + self.slope1 * memories[1] + self.slope2 * memories[2]
 
 
 @dataclasses.dataclass
-class MaxSize(Derived):
-    def cost(self, *memories: int, values=()) -> int:
-        return self.model.cost(max(memories))
+class QuadraticCost(CostingFun):
+    """c0 + c1 * size + c2 * size^2"""
 
-
-@dataclasses.dataclass
-class LinearOnDiagonal(CostingFun):
-    model_on_diagonal: LinearCost
-    model_off_diagonal: ConstantCost = dataclasses.field(
-        default_factory=lambda: ConstantCost(0)
-    )
-
-    def cost(self, *memories: int, values=()) -> int:
-        x, y = memories[0], memories[1]
-        if x == y:
-            return self.model_on_diagonal.cost(x)
-        return self.model_off_diagonal.cost(x, y)
-
-    @classmethod
-    def from_arguments(cls, arguments: Union[Dict[str, Any]]):
-        const_model = ConstantCost(arguments["constant"])
-        linear_model = LinearCost(arguments["intercept"], arguments["slope"])
-        return cls(linear_model, const_model)
-
-    def update_from_network_config(
-        self, network_config: Dict[str, int], prefix: str = ""
-    ):
-        self.model_off_diagonal.constant = network_config.get(
-            f"{prefix}-arguments-constant", DEFAULT_COST_COEFF
-        )
-        self.model_on_diagonal.update_from_network_config(network_config, prefix)
-
-
-@dataclasses.dataclass
-class ConstAboveDiagonal(CostingFun):
-    model_below_equal_diagonal: CostingFun
-    model_above_diagonal: ConstantCost = dataclasses.field(
-        default_factory=lambda: ConstantCost(0)
-    )
-
-    def cost(self, *memories: int, values=()) -> int:
-        x, y = memories[0], memories[1]
-        if x < y:
-            return self.model_above_diagonal.cost(x, y)
-        return self.model_below_equal_diagonal.cost(x, y)
-
-    @classmethod
-    def from_arguments(cls, arguments: Union[Dict[str, Any]]):
-        model = parse_costing_fun(arguments["model"])
-        const = ConstantCost(arguments["constant"])
-        return cls(model, const)
-
-    def update_from_network_config(
-        self, network_config: Dict[str, int], prefix: str = ""
-    ):
-        self.model_above_diagonal.constant = network_config.get(
-            f"{prefix}-arguments-constant", DEFAULT_COST_COEFF
-        )
-        self.model_below_equal_diagonal.update_from_network_config(
-            network_config,
-            (
-                f"{prefix}-arguments-model"
-                if not isinstance(self.model_below_equal_diagonal, QuadraticInXAndY)
-                else prefix
-            ),
-        )
-
-
-@dataclasses.dataclass
-class ConstBelowDiagonal(CostingFun):
-    model_above_equal_diagonal: CostingFun
-    model_below_diagonal: ConstantCost = dataclasses.field(
-        default_factory=lambda: ConstantCost(0)
-    )
-
-    def cost(self, *memories: int, values=()) -> int:
-        x, y = memories[0], memories[1]
-        if x >= y:
-            return self.model_above_equal_diagonal.cost(x, y)
-        return self.model_below_diagonal.cost(x, y)
-
-    @classmethod
-    def from_arguments(cls, arguments: Union[Dict[str, Any]]):
-        model = parse_costing_fun(arguments["model"])
-        const = ConstantCost(arguments["constant"])
-        return cls(model, const)
-
-    def update_from_network_config(
-        self, network_config: Dict[str, int], prefix: str = ""
-    ):
-        self.model_below_diagonal.constant = network_config.get(
-            f"{prefix}-arguments-constant", DEFAULT_COST_COEFF
-        )
-        self.model_above_equal_diagonal.update_from_network_config(
-            network_config,
-            (
-                f"{prefix}-arguments-model"
-                if not isinstance(self.model_above_equal_diagonal, QuadraticInXAndY)
-                else prefix
-            ),
-        )
-
-
-@dataclasses.dataclass
-class QuadraticInY(CostingFun):
     c0: int = 0
     c1: int = 0
     c2: int = 0
+    index = 0
 
     def cost(self, *memories: int, values=()) -> int:
-        return self.c0 + self.c1 * memories[1] + self.c2 * memories[1] ** 2
-
-    @classmethod
-    def from_arguments(cls, arguments: Dict[str, int]):
-        return cls(**arguments)
-
-    def update_from_network_config(
-        self, network_config: Dict[str, int], prefix: str = ""
-    ):
-        self.c0 = network_config.get(f"{prefix}-arguments-c0", DEFAULT_COST_COEFF)
-        self.c1 = network_config.get(f"{prefix}-arguments-c1", DEFAULT_COST_COEFF)
-        self.c2 = network_config.get(f"{prefix}-arguments-c2", DEFAULT_COST_COEFF)
+        s = memories[self.index]
+        return self.c0 + self.c1 * s + self.c2 * s * s
 
 
-@dataclasses.dataclass
-class QuadraticInZ(CostingFun):
-    c0: int = 0
-    c1: int = 0
-    c2: int = 0
+class QuadraticInX(QuadraticCost):
+    index = 0
 
-    def cost(self, *memories: int, values=()) -> int:
-        return self.c0 + self.c1 * memories[2] + self.c2 * memories[2] ** 2
 
-    @classmethod
-    def from_arguments(cls, arguments: Dict[str, int]):
-        return cls(**arguments)
+class QuadraticInY(QuadraticCost):
+    index = 1
 
-    def update_from_network_config(
-        self, network_config: Dict[str, int], prefix: str = ""
-    ):
-        self.c0 = network_config.get(f"{prefix}-arguments-c0", DEFAULT_COST_COEFF)
-        self.c1 = network_config.get(f"{prefix}-arguments-c1", DEFAULT_COST_COEFF)
-        self.c2 = network_config.get(f"{prefix}-arguments-c2", DEFAULT_COST_COEFF)
+
+class QuadraticInZ(QuadraticCost):
+    index = 2
 
 
 @dataclasses.dataclass
 class QuadraticInXAndY(CostingFun):
     c00: int = 0
-    c01: int = 0
-    c02: int = 0
     c10: int = 0
-    c11: int = 0
+    c01: int = 0
     c20: int = 0
+    c11: int = 0
+    c02: int = 0
     minimum: int = 0
 
     def cost(self, *memories: int, values=()) -> int:
@@ -386,94 +245,154 @@ class QuadraticInXAndY(CostingFun):
             self.c00
             + self.c10 * x
             + self.c01 * y
-            + +self.c20 * x * x
+            + self.c20 * x * x
             + self.c11 * x * y
             + self.c02 * y * y
         )
         return max(poly, self.minimum)
 
-    @classmethod
-    def from_arguments(cls, arguments: Dict[str, int]):
-        return cls(**arguments)
 
-    def update_from_network_config(
-        self, network_config: Dict[str, int], prefix: str = ""
-    ):
-        self.c00 = network_config.get(f"{prefix}-arguments-c00", DEFAULT_COST_COEFF)
-        self.c10 = network_config.get(f"{prefix}-arguments-c10", DEFAULT_COST_COEFF)
-        self.c01 = network_config.get(f"{prefix}-arguments-c01", DEFAULT_COST_COEFF)
-        self.c20 = network_config.get(f"{prefix}-arguments-c20", DEFAULT_COST_COEFF)
-        self.c11 = network_config.get(f"{prefix}-arguments-c11", DEFAULT_COST_COEFF)
-        self.c02 = network_config.get(f"{prefix}-arguments-c02", DEFAULT_COST_COEFF)
-        self.minimum = network_config.get(
-            f"{prefix}-arguments-minimum", DEFAULT_COST_COEFF
-        )
+@dataclasses.dataclass
+class WithInteractionInXAndY(CostingFun):
+    c00: int = 0
+    c10: int = 0
+    c01: int = 0
+    c11: int = 0
+
+    def cost(self, *memories: int, values=()) -> int:
+        x, y = memories[0], memories[1]
+        return self.c00 + self.c10 * x + self.c01 * y + self.c11 * x * y
 
 
 @dataclasses.dataclass
-class LiteralInYOrLinearInZ(CostingFun):
-    intercept: int = 0
-    slope: int = 0
+class ExpModCost(CostingFun):
+    """Costing of expModInteger a e m, penalized by 50% if a is larger than m"""
+
+    coefficient00: int = 0
+    coefficient11: int = 0
+    coefficient12: int = 0
 
     def cost(self, *memories: int, values=()) -> int:
-        y = values[1].literal_cost()
-        if y == 0:
+        aa, ee, mm = memories[0], memories[1], memories[2]
+        cost0 = (
+            self.coefficient00
+            + self.coefficient11 * ee * mm
+            + self.coefficient12 * ee * mm * mm
+        )
+        if aa <= mm:
+            return cost0
+        return cost0 + cost0 // 2
+
+
+@dataclasses.dataclass
+class LiteralInYOrLinearInZ(LinearCost):
+    """
+    For integerToByteString: if the width (y) is zero, linear in z, otherwise y
+    """
+
+    def cost(self, *memories: int, values=()) -> int:
+        if memories[1] == 0:
             return self.intercept + self.slope * memories[2]
-        return y
-
-    @classmethod
-    def from_arguments(cls, arguments: Dict[str, int]):
-        return cls(**arguments)
-
-    def update_from_network_config(
-        self, network_config: Dict[str, int], prefix: str = ""
-    ):
-        self.c00 = network_config.get(f"{prefix}-arguments-c00", DEFAULT_COST_COEFF)
-        self.c10 = network_config.get(f"{prefix}-arguments-c10", DEFAULT_COST_COEFF)
-        self.c01 = network_config.get(f"{prefix}-arguments-c01", DEFAULT_COST_COEFF)
-        self.c20 = network_config.get(f"{prefix}-arguments-c20", DEFAULT_COST_COEFF)
-        self.c11 = network_config.get(f"{prefix}-arguments-c11", DEFAULT_COST_COEFF)
-        self.c02 = network_config.get(f"{prefix}-arguments-c02", DEFAULT_COST_COEFF)
-        self.minimum = network_config.get(
-            f"{prefix}-arguments-minimum", DEFAULT_COST_COEFF
-        )
+        return memories[1]
 
 
 @dataclasses.dataclass
-class LinearInYAndZ(CostingFun):
-    intercept: int = 0
-    slope1: int = 0
-    slope2: int = 0
+class ModelWithConstant(CostingFun):
+    """A costing function combining a constant and another model, depending on the diagonal"""
 
-    def cost(self, *memories: int, values=()) -> int:
-        return self.intercept + self.slope1 * memories[1] + self.slope2 * memories[2]
+    constant: int
+    model: CostingFun
 
     @classmethod
-    def from_arguments(cls, arguments: Dict[str, int]):
-        return cls(**arguments)
-
-    def update_from_network_config(
-        self, network_config: Dict[str, int], prefix: str = ""
-    ):
-        self.intercept = network_config.get(
-            f"{prefix}-arguments-intercept", DEFAULT_COST_COEFF
-        )
-        self.slope1 = network_config.get(
-            f"{prefix}-arguments-slope1", DEFAULT_COST_COEFF
-        )
-        self.slope2 = network_config.get(
-            f"{prefix}-arguments-slope2", DEFAULT_COST_COEFF
-        )
+    def from_arguments(cls, arguments: Dict[str, Any]):
+        return cls(arguments["constant"], parse_costing_fun(arguments["model"]))
 
 
-# we automatically parse the model of each builtin from
-# https://github.com/input-output-hk/plutus/blob/43ecfc3403cf908c55af57c8461e96e8b131b97c/plutus-core/cost-model/data/builtinCostModel.json
+class ConstAboveDiagonal(ModelWithConstant):
+    def cost(self, *memories: int, values=()) -> int:
+        if memories[0] < memories[1]:
+            return self.constant
+        return self.model.cost(*memories, values=values)
+
+
+class ConstBelowDiagonal(ModelWithConstant):
+    def cost(self, *memories: int, values=()) -> int:
+        if memories[0] > memories[1]:
+            return self.constant
+        return self.model.cost(*memories, values=values)
+
+
+class ConstOffDiagonal(ModelWithConstant):
+    def cost(self, *memories: int, values=()) -> int:
+        if memories[0] != memories[1]:
+            return self.constant
+        return self.model.cost(memories[0], values=values)
+
+
+class AboveAndBelowDiagonal(ModelWithConstant):
+    """Ignores the constant and runs the model on (max(x, y), min(x, y))"""
+
+    def cost(self, *memories: int, values=()) -> int:
+        x, y = memories[0], memories[1]
+        return self.model.cost(max(x, y), min(x, y), values=values)
+
+
+class LinearOnDiagonal(ConstOffDiagonal):
+    """Backwards compatible name for const_off_diagonal with a linear model on the diagonal"""
+
+    @classmethod
+    def from_arguments(cls, arguments: Dict[str, Any]):
+        return cls(
+            arguments["constant"],
+            LinearInX(arguments["intercept"], arguments["slope"]),
+        )
+
+
+COSTING_FUN_DICT = {
+    fun.__name__: fun
+    for fun in (
+        ConstantCost,
+        LinearInX,
+        LinearInY,
+        LinearInZ,
+        LinearInU,
+        AddedSizes,
+        MultipliedSizes,
+        MinSize,
+        MaxSize,
+        LinearInMaxYz,
+        SubtractedSizes,
+        LinearInY2,
+        LinearInXAndY,
+        LinearInYAndZ,
+        QuadraticInX,
+        QuadraticInY,
+        QuadraticInZ,
+        QuadraticInXAndY,
+        WithInteractionInXAndY,
+        ExpModCost,
+        LiteralInYOrLinearInZ,
+        ConstAboveDiagonal,
+        ConstBelowDiagonal,
+        ConstOffDiagonal,
+        AboveAndBelowDiagonal,
+        LinearOnDiagonal,
+    )
+}
+
+
+def parse_costing_fun(model: dict) -> CostingFun:
+    type, arguments = model["type"], model["arguments"]
+    CamelCaseType = "".join(x.capitalize() for x in type.split("_"))
+    return COSTING_FUN_DICT[CamelCaseType].from_arguments(arguments)
 
 
 @dataclasses.dataclass
 class BuiltinCostModel:
     cpu: Dict[BuiltInFun, CostingFun]
     memory: Dict[BuiltInFun, CostingFun]
+    # the JSON description this model was parsed from (allows updating parameters)
+    source: dict = None
 
 
 class CekOp(enum.Enum):
@@ -493,88 +412,143 @@ class CekOp(enum.Enum):
 class CekMachineCostModel:
     cpu: Dict[CekOp, ConstantCost]
     memory: Dict[CekOp, ConstantCost]
+    # the JSON description this model was parsed from (allows updating parameters)
+    source: dict = None
 
 
-COSTING_FUN_DICT = {
-    fun.__name__: fun
-    for fun in (
-        ConstBelowDiagonal,
-        ConstantCost,
-        ConstAboveDiagonal,
-        LinearOnDiagonal,
-        LinearCost,
-        AddedSizes,
-        MultipliedSizes,
-        MinSize,
-        MaxSize,
-        LiteralInX,
-        LinearInX,
-        LinearInY,
-        LinearInZ,
-        LinearInMaxYz,
-        LinearInYAndZ,
-        SubtractedSizes,
-        QuadraticInY,
-        QuadraticInZ,
-        QuadraticInXAndY,
-        LiteralInYOrLinearInZ,
-    )
-}
+def builtin_fun_from_cost_model_name(name: str) -> BuiltInFun:
+    builtin_fun_name = "_".join(x[:1].capitalize() + x[1:] for x in name.split("_"))
+    return BuiltInFun.__members__[builtin_fun_name]
 
 
-def parse_costing_fun(model: dict):
-    type, arguments = model["type"], model["arguments"]
-    CamelCaseType = "".join(x.capitalize() for x in type.split("_"))
-    costing_fun = COSTING_FUN_DICT[CamelCaseType]
-    return costing_fun.from_arguments(arguments)
-
-
-def parse_builtin_cost_model(model: dict):
-    cost_model = BuiltinCostModel({}, {})
+def parse_builtin_cost_model(model: dict) -> BuiltinCostModel:
+    """
+    Parses a builtin cost model JSON description.
+    Entries for builtins unknown to this implementation are skipped.
+    """
+    cost_model = BuiltinCostModel({}, {}, model)
     for fun, d in model.items():
-        builtin_fun_name = "_".join(x[:1].capitalize() + x[1:] for x in fun.split("_"))
-        builtin_fun = BuiltInFun.__dict__[builtin_fun_name]
+        try:
+            builtin_fun = builtin_fun_from_cost_model_name(fun)
+        except KeyError:
+            continue
         cost_model.memory[builtin_fun] = parse_costing_fun(d["memory"])
         cost_model.cpu[builtin_fun] = parse_costing_fun(d["cpu"])
     return cost_model
 
 
-def updated_builtin_cost_model_from_network_config(
-    builtin_cost_model: BuiltinCostModel, network_config: Dict[str, int]
-):
-    builtin_cost_model = copy.deepcopy(builtin_cost_model)
-    for mode, cost_fun_dicts in (
-        ("cpu", builtin_cost_model.cpu),
-        ("memory", builtin_cost_model.memory),
-    ):
-        for builtin, cost_model in cost_fun_dicts.items():
-            builtin_fun_name = builtin.name[:1].lower() + builtin.name[1:]
-            prefix = f"{builtin_fun_name}-{mode}"
-            cost_model.update_from_network_config(network_config, prefix)
-    return builtin_cost_model
+def parse_cek_machine_cost_model(model: dict) -> CekMachineCostModel:
+    cost_model = CekMachineCostModel({}, {}, model)
+    for op, d in model.items():
+        enum_name = str(op)[len("cek") :][: -len("Cost")]
+        cek_op = CekOp.__members__[enum_name]
+        cost_model.memory[cek_op] = ConstantCost(d["exBudgetMemory"])
+        cost_model.cpu[cek_op] = ConstantCost(d["exBudgetCPU"])
+    return cost_model
 
 
-class PlutusVersion(enum.Enum):
-    PlutusV1 = "PlutusV1"
-    PlutusV2 = "PlutusV2"
-    PlutusV3 = "PlutusV3"
+# Cost model parameters (as set by the ledger)
+# See plutus-core/plutus-core/src/PlutusCore/Evaluation/Machine/CostModelInterface.hs
+
+COST_MODEL_FILES_DIR = Path(__file__).parent.joinpath("cost_model_files")
+VARIANTS_DIR = COST_MODEL_FILES_DIR.joinpath("variants")
+PARAM_NAMES_DIR = COST_MODEL_FILES_DIR.joinpath("param_names")
+NETWORK_CONFIG_DIR = COST_MODEL_FILES_DIR
+# Parameters missing from the ledger parameter list are set to this value
+MAX_INT64 = 2**63 - 1
+
+
+def flatten_params(model: dict, prefix: str = "") -> Dict[str, int]:
+    """Flattens the numeric entries of a cost model description to parameter names joined by '-'"""
+    res = {}
+    for k, v in model.items():
+        name = f"{prefix}-{k}" if prefix else k
+        if isinstance(v, dict):
+            res.update(flatten_params(v, name))
+        elif isinstance(v, int):
+            res[name] = v
+    return res
+
+
+def apply_params(model: dict, params: Dict[str, int]) -> dict:
+    """
+    Returns a copy of the cost model description with the given parameters (by name) overridden.
+    Raises a KeyError for parameter names that do not exist in the model.
+    """
+    model = copy.deepcopy(model)
+    flat = flatten_params(model)
+    for name, value in params.items():
+        if name not in flat:
+            raise KeyError(f"Unknown cost model parameter {name}")
+        # walk the path; keys may contain '-'-free names only
+        path = name.split("-")
+        d = model
+        for p in path[:-1]:
+            d = d[p]
+        d[path[-1]] = value
+    return model
 
 
 @functools.lru_cache()
-def default_builtin_cost_model_base():
-    # TODO choose different base cost model based on Plutus Version
-    builtinCostModel = (
-        Path(__file__)
-        .parent.joinpath("cost_model_files")
-        .joinpath("base")
-        .joinpath("builtinCostModel.json")
+def param_names(plutus_version: PlutusVersion) -> List[str]:
+    """The ledger cost model parameter names, in the order of the ledger parameter list"""
+    with open(PARAM_NAMES_DIR.joinpath(f"{plutus_version.value}.json")) as f:
+        return json.load(f)
+
+
+def params_from_list(plutus_version: PlutusVersion, values: List[int]):
+    """
+    Maps a ledger cost model parameter list to named parameters.
+    Like the ledger, missing parameters are set to the maximum 64 bit integer,
+    superfluous parameters are ignored.
+    """
+    names = param_names(plutus_version)
+    values = list(values) + [MAX_INT64] * (len(names) - len(values))
+    return dict(zip(names, values))
+
+
+def params_from_network_config(plutus_version: PlutusVersion, network_config: dict):
+    """
+    Named parameters of the network config for one ledger language.
+    Parameters known to the ledger language but not set in the config are set to the maximum 64 bit
+    integer (as the ledger does for parameter lists that are too short).
+    """
+    return {n: network_config.get(n, MAX_INT64) for n in param_names(plutus_version)}
+
+
+def _builtin_params(params: Dict[str, int], model: dict) -> Dict[str, int]:
+    keys = flatten_params(model)
+    return {k: v for k, v in params.items() if k in keys}
+
+
+def updated_builtin_cost_model_from_network_config(
+    builtin_cost_model: BuiltinCostModel, network_config: Dict[str, int]
+) -> BuiltinCostModel:
+    """Overrides the parameters of the cost model with the (named) parameters of the network config"""
+    return parse_builtin_cost_model(
+        apply_params(
+            builtin_cost_model.source,
+            _builtin_params(network_config, builtin_cost_model.source),
+        )
     )
-    with open(builtinCostModel) as f:
-        d = json.load(f)
-    return parse_builtin_cost_model(d)
 
 
-NETWORK_CONFIG_DIR = Path(__file__).parent.joinpath("cost_model_files")
+def updated_cek_machine_cost_model_from_network_config(
+    cek_machine_cost_model: CekMachineCostModel, network_config: Dict[str, int]
+) -> CekMachineCostModel:
+    """Overrides the parameters of the cost model with the (named) parameters of the network config"""
+    return parse_cek_machine_cost_model(
+        apply_params(
+            cek_machine_cost_model.source,
+            _builtin_params(network_config, cek_machine_cost_model.source),
+        )
+    )
+
+
+@functools.lru_cache()
+def _variant_json(kind: str, file_variant: str) -> dict:
+    with open(VARIANTS_DIR.joinpath(f"{kind}{file_variant}.json")) as f:
+        return json.load(f)
 
 
 def load_network_config(config_date: datetime.date):
@@ -596,15 +570,9 @@ def load_network_config(config_date: datetime.date):
             latest_date = dir_date
             latest_dir_name = dir.name
     network_config_dir = NETWORK_CONFIG_DIR.joinpath(latest_dir_name)
-    file = None
-    for file in network_config_dir.iterdir():
-        if file.suffix == "json":
-            break
-    if file is None:
-        raise ValueError("Latest network config could not be loaded")
+    (file,) = [f for f in network_config_dir.iterdir() if f.suffix == ".json"]
     with open(file) as f:
-        d = json.load(f)
-    return d
+        return json.load(f)
 
 
 @functools.lru_cache(maxsize=1)
@@ -619,84 +587,68 @@ def latest_network_config_plutus(plutus_version: PlutusVersion):
     return latest_network_config()[plutus_version.value]
 
 
-def default_builtin_cost_model(plutus_version: PlutusVersion):
-    return updated_builtin_cost_model_from_network_config(
-        default_builtin_cost_model_base(), latest_network_config_plutus(plutus_version)
+def _cost_model_json(
+    kind: str, plutus_version: PlutusVersion, protocol_version: int
+) -> dict:
+    variant = semantics_variant(plutus_version, protocol_version)
+    model = _variant_json(kind, COST_MODEL_FILE_FOR_VARIANT[variant])
+    if protocol_version <= CURRENT_MAINNET_PROTOCOL_VERSION and (
+        ledger_language_available(plutus_version, protocol_version)
+    ):
+        # the network parameters are only meaningful for protocol versions that are (or were) active
+        params = params_from_network_config(
+            plutus_version, latest_network_config_plutus(plutus_version)
+        )
+        model = apply_params(model, _builtin_params(params, model))
+    return model
+
+
+@functools.lru_cache()
+def default_builtin_cost_model(
+    plutus_version: PlutusVersion,
+    protocol_version: int = CURRENT_MAINNET_PROTOCOL_VERSION,
+) -> BuiltinCostModel:
+    """
+    The builtin cost model for the ledger language and protocol version.
+    For protocol versions up to the current mainnet version, the parameters are the latest mainnet parameters,
+    for future protocol versions the default parameters of the reference implementation.
+    """
+    return parse_builtin_cost_model(
+        _cost_model_json("builtinCostModel", plutus_version, protocol_version)
     )
 
 
 @functools.lru_cache()
+def default_cek_machine_cost_model(
+    plutus_version: PlutusVersion,
+    protocol_version: int = CURRENT_MAINNET_PROTOCOL_VERSION,
+) -> CekMachineCostModel:
+    """See default_builtin_cost_model"""
+    return parse_cek_machine_cost_model(
+        _cost_model_json("cekMachineCosts", plutus_version, protocol_version)
+    )
+
+
 def default_builtin_cost_model_plutus_v1():
     return default_builtin_cost_model(PlutusVersion.PlutusV1)
 
 
-@functools.lru_cache()
 def default_builtin_cost_model_plutus_v2():
     return default_builtin_cost_model(PlutusVersion.PlutusV2)
 
 
-@functools.lru_cache()
 def default_builtin_cost_model_plutus_v3():
     return default_builtin_cost_model(PlutusVersion.PlutusV3)
 
 
-def parse_cek_machine_cost_model(model: dict):
-    cost_model = CekMachineCostModel({}, {})
-    for op, d in model.items():
-        enum_name = str(op)[len("cek") :][: -len("Cost")]
-        cek_op = CekOp.__dict__[enum_name]
-        cost_model.memory[cek_op] = ConstantCost(d["exBudgetMemory"])
-        cost_model.cpu[cek_op] = ConstantCost(d["exBudgetCPU"])
-    return cost_model
-
-
-@functools.lru_cache()
-def default_cek_machine_cost_model_base():
-    builtinCostModel = (
-        Path(__file__)
-        .parent.joinpath("cost_model_files")
-        .joinpath("base")
-        .joinpath("cekMachineCosts.json")
-    )
-    with open(builtinCostModel) as f:
-        d = json.load(f)
-    return parse_cek_machine_cost_model(d)
-
-
-def updated_cek_machine_cost_model_from_network_config(
-    cek_machine_cost_model: CekMachineCostModel, network_config: Dict[str, int]
-):
-    cek_machine_cost_model = copy.deepcopy(cek_machine_cost_model)
-    for mode, cost_fun_dicts in (
-        ("CPU", cek_machine_cost_model.cpu),
-        ("Memory", cek_machine_cost_model.memory),
-    ):
-        for cek_op, cost_model in cost_fun_dicts.items():
-            cek_op_name = f"cek{cek_op.name}Cost"
-            cost_model.constant = network_config.get(
-                f"{cek_op_name}-exBudget{mode}", DEFAULT_COST_COEFF
-            )
-    return cek_machine_cost_model
-
-
-def default_cek_machine_cost_model(plutus_version: PlutusVersion):
-    return updated_cek_machine_cost_model_from_network_config(
-        default_cek_machine_cost_model_base(),
-        latest_network_config_plutus(plutus_version),
-    )
-
-
-@functools.lru_cache()
 def default_cek_machine_cost_model_plutus_v1():
     return default_cek_machine_cost_model(PlutusVersion.PlutusV1)
 
 
-@functools.lru_cache()
 def default_cek_machine_cost_model_plutus_v2():
     return default_cek_machine_cost_model(PlutusVersion.PlutusV2)
 
 
-@functools.lru_cache()
 def default_cek_machine_cost_model_plutus_v3():
     return default_cek_machine_cost_model(PlutusVersion.PlutusV3)
 

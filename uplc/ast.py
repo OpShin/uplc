@@ -1413,6 +1413,26 @@ BuiltInFunEvalMap = {
     )(lambda x, y: BuiltinBool(pyblst().final_verify(x.value, y.value))),
 }
 
+
+# For builtins whose costing does not use the plain ex_mem of the arguments:
+# maps the builtin to a function from the argument list to the sizes seen by the cost model
+def _num_bytes_costed_as_num_words(arg: AST) -> int:
+    # NumBytesCostedAsNumWords in ExMemoryUsage.hs
+    return (abs(arg.value) - 1) // 8 + 1
+
+
+BuiltInFunArgSizeMap: Dict[BuiltInFun, typing.Callable[[List[AST]], List[int]]] = {
+    BuiltInFun.IntegerToByteString: lambda args: [
+        args[0].ex_mem(),
+        _num_bytes_costed_as_num_words(args[1]),
+        args[2].ex_mem(),
+    ],
+    BuiltInFun.ReplicateByte: lambda args: [
+        _num_bytes_costed_as_num_words(args[0]),
+        args[1].ex_mem(),
+    ],
+}
+
 BuiltInFunForceMap = defaultdict(int)
 BuiltInFunForceMap.update(
     {
