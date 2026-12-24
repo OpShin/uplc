@@ -1,5 +1,6 @@
 from ast import NodeVisitor
 from .ast import *
+from .util import NodeVisitor as UPLCNodeVisitor
 
 
 def _int_to_bits(x: int):
@@ -245,6 +246,15 @@ class FlatEncodingVisitor(NodeVisitor):
     def visit_BuiltinArray(self, n: BuiltinArray):
         self.visit_Constant(n)
 
+    def visit_BuiltinBLS12381G1Element(self, n: BuiltinBLS12381G1Element):
+        self.visit_Constant(n)
+
+    def visit_BuiltinBLS12381G2Element(self, n: BuiltinBLS12381G2Element):
+        self.visit_Constant(n)
+
+    def visit_BuiltinBLS12381Mlresult(self, n: BuiltinBLS12381Mlresult):
+        self.visit_Constant(n)
+
     def visit_PlutusData(self, n: PlutusData):
         self.visit_Constant(n)
 
@@ -312,6 +322,22 @@ class ConstantValueFlatEncodingVisitor(NodeVisitor):
             self.visit(v)
         self.bit_writer.write("0")
 
+    def _visit_bls(self, n: Constant):
+        # as upstream: the type can be encoded (e.g. empty lists), but not the elements
+        raise ValueError(
+            f"Flat encoding is not supported for constants of type {n.typestring()}, "
+            "use the compress/uncompress builtins on bytestrings instead"
+        )
+
+    visit_BuiltinBLS12381G1Element = _visit_bls
+    visit_BuiltinBLS12381G2Element = _visit_bls
+    visit_BuiltinBLS12381Mlresult = _visit_bls
+
+    def generic_visit(self, node):
+        raise NotImplementedError(
+            f"Can not flat encode values of {type(node).__name__}"
+        )
+
     def visit_PlutusData(self, n: PlutusData):
         self.bit_writer.write_bytes(plutus_cbor_dumps(n))
 
@@ -378,6 +404,20 @@ class ConstantTypeFlatEncodingVisitor(NodeVisitor):
         self.bit_writer.write("1")
         self.visit(n.sample_value)
 
+    def visit_BuiltinBLS12381G1Element(self, n: BuiltinBLS12381G1Element):
+        self.bit_writer.write_nibble(9)
+
+    def visit_BuiltinBLS12381G2Element(self, n: BuiltinBLS12381G2Element):
+        self.bit_writer.write_nibble(10)
+
+    def visit_BuiltinBLS12381Mlresult(self, n: BuiltinBLS12381Mlresult):
+        self.bit_writer.write_nibble(11)
+
+    def generic_visit(self, node):
+        raise NotImplementedError(
+            f"Can not flat encode the type of {type(node).__name__}"
+        )
+
     def visit_PlutusData(self, n: PlutusData):
         self.bit_writer.write_nibble(8)
 
@@ -395,3 +435,33 @@ class ConstantTypeFlatEncodingVisitor(NodeVisitor):
 
     def visit_PlutusConstr(self, n: PlutusConstr):
         self.visit_PlutusData(n)
+
+
+class _UnencodableConstantFinder(UPLCNodeVisitor):
+    def __init__(self):
+        self.found = False
+
+    def visit_BuiltinBLS12381G1Element(self, n):
+        self.found = True
+
+    def visit_BuiltinBLS12381G2Element(self, n):
+        self.found = True
+
+    def visit_BuiltinBLS12381Mlresult(self, n):
+        self.found = True
+
+    def visit_BuiltinList(self, n: BuiltinList):
+        # the sample value only determines the type, which can be encoded
+        for v in n.values:
+            self.visit(v)
+
+    def visit_BuiltinArray(self, n: BuiltinArray):
+        for v in n.values:
+            self.visit(v)
+
+
+def flat_encodable(node: AST) -> bool:
+    """Whether the term can be flat encoded (constants containing BLS12-381 elements can not)"""
+    finder = _UnencodableConstantFinder()
+    finder.visit(node)
+    return not finder.found

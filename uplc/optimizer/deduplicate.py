@@ -51,6 +51,7 @@ class OccurrenceCounter(NodeVisitor):
 
     def generic_visit(self, node: AST):
         from ..tools import flatten
+        from ..flat_encoder import flat_encodable
 
         super().generic_visit(node)
         # check if it is a constant final result, if not we can not safely optimize it
@@ -62,6 +63,9 @@ class OccurrenceCounter(NodeVisitor):
         unbound.visit(node)
         if len(unbound.unbound) > 0:
             # cannot optimize terms with unbound variables
+            return
+        if not flat_encodable(node):
+            # the flat encoding is the key, terms that can not be encoded are skipped
             return
         # flatten the node and insert into map
         flat = flatten(node)
@@ -114,7 +118,11 @@ class Deduplicate(NodeTransformer):
 
     def visit_Program(self, node: Program) -> AST:
         from ..tools import flatten, parse
+        from ..flat_encoder import flat_encodable
 
+        if not flat_encodable(node):
+            # the size is measured in flat encoding, programs that can not be encoded are kept
+            return node
         # make a copy of the node by dumping and parsing again
         copied_node = parse(node.dumps())
         # perform deduplication

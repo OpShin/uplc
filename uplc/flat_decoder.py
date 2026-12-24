@@ -262,6 +262,12 @@ class UplcDeserializer:
                     )
         elif typ == 8:
             return PlutusInteger(0)
+        elif typ == 9:
+            return BuiltinBLS12381G1Element(BlstP1Element())
+        elif typ == 10:
+            return BuiltinBLS12381G2Element(BlstP2Element())
+        elif typ == 11:
+            return BuiltinBLS12381Mlresult(BlstFP12Element())
         elif typ == 13:
             return BuiltinValue()
         else:
@@ -305,6 +311,20 @@ class UplcDeserializer:
                     raise ValueError(f"unhandled container type {container_type}")
         elif typ == 8:
             return lambda: self.read_data()
+        elif typ in (9, 10, 11):
+            # as upstream: the type can be decoded (e.g. empty lists), but not the elements
+            type_name = {
+                9: "bls12_381_G1_element",
+                10: "bls12_381_G2_element",
+                11: "bls12_381_mlresult",
+            }[typ]
+
+            def fail():
+                raise ValueError(
+                    f"Flat decoding is not supported for objects of type {type_name}"
+                )
+
+            return fail
         elif typ == 13:
             return lambda: self.read_value()
         else:

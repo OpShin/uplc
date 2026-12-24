@@ -492,6 +492,9 @@ class Parser:
             "bls12_381_G2_element": lambda: ast.BuiltinBLS12381G2Element(
                 ast.BlstP2Element()
             ),
+            "bls12_381_mlresult": lambda: ast.BuiltinBLS12381Mlresult(
+                ast.BlstFP12Element()
+            ),
         }[name]()
 
     def con_list(self, parse_elem, elem_types=None) -> list:
