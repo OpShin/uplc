@@ -24,6 +24,30 @@ from uplc.util import NodeVisitor
 
 from uplc.transformer.unique_variables import UniqueVariableTransformer
 from uplc.util import UnboundVariableVisitor
+from uplc.machine import Machine
+from uplc.cost_model import (
+    default_budget,
+    default_builtin_cost_model_plutus_v3,
+    default_cek_machine_cost_model_plutus_v3,
+)
+
+
+def admissible(p: Program) -> bool:
+    """
+    Whether the program passes the checks before evaluation in the default protocol version
+    (e.g. no unavailable builtins). Optimizations may legitimately turn
+    inadmissible programs into admissible ones (e.g. by removing an unused builtin).
+    """
+    try:
+        Machine(
+            default_budget(),
+            default_cek_machine_cost_model_plutus_v3(),
+            default_builtin_cost_model_plutus_v3(),
+        ).check_program(p)
+    except RuntimeError:
+        return False
+    return True
+
 
 pos_int = hst.integers(min_value=0, max_value=2**64 - 1)
 
@@ -265,6 +289,8 @@ class HypothesisTests(unittest.TestCase):
     @hypothesis.example(parse('(program 1.0.0 (con string "---"))'))
     def test_rewrite_no_semantic_change(self, p):
         code = dumps(p)
+        if not admissible(p):
+            return
         try:
             rewrite_p = unique_variables.UniqueVariableTransformer().visit(parse(code))
         except (unique_variables.FreeVariableError, SyntaxError):
@@ -349,9 +375,14 @@ class HypothesisTests(unittest.TestCase):
     )
     def test_preeval_no_semantic_change(self, p):
         code = dumps(p)
+        if not admissible(p):
+            return
         try:
             orig_p = parse(code).term
-        except SyntaxError:
+            # only closed terms (before PV12, free variables in case/constr are admitted
+            # and may remain in the result)
+            UniqueVariableTransformer().visit(orig_p)
+        except (SyntaxError, unique_variables.FreeVariableError):
             return
         rewrite_p = pre_evaluation.PreEvaluationOptimizer().visit(p).term
         params = []
@@ -471,6 +502,8 @@ class HypothesisTests(unittest.TestCase):
         self, p: Program, expected: Optional[str]
     ):
         code = dumps(p)
+        if not admissible(p):
+            return
         orig_p = parse(code).term
         rewrite_p = (
             deduplicate.Deduplicate().visit(UniqueVariableTransformer().visit(p)).term
@@ -589,6 +622,8 @@ class HypothesisTests(unittest.TestCase):
     )
     def test_apply_lambda_no_semantic_change_and_size_increase(self, p, max_increase):
         code = dumps(p)
+        if not admissible(p):
+            return
         orig_p = parse(code).term
         rewrite_p = (
             pre_apply_args.ApplyLambdaTransformer(max_increase)
@@ -670,6 +705,8 @@ class HypothesisTests(unittest.TestCase):
     @hypothesis.example(parse("(program 1.0.0 [(lam x (delay x)) (con integer 0)])"))
     def test_inline_variables_no_semantic_change(self, p):
         code = dumps(p)
+        if not admissible(p):
+            return
         orig_p = parse(code).term
         rewrite_p = (
             inline_variables.InlineVariableOptimizer()
