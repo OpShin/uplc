@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from enum import Enum, auto
 import hashlib
 from itertools import zip_longest
-from typing import List, Any, Dict, Union
+from typing import List, Any, Dict, Union, Callable
 
 import bitarray
 import cbor2
@@ -410,6 +410,117 @@ class BuiltinBLS12381Mlresult(Constant):
 
     def ex_mem(self) -> int:
         return 72
+
+
+# Invariants of the builtin value type (see PlutusCore/Value.hs)
+VALUE_MAX_KEY_LEN = 32
+VALUE_QUANTITY_MIN = -(2**127)
+VALUE_QUANTITY_MAX = 2**127 - 1
+
+
+def _check_value_key(key: bytes, ctx: str) -> bytes:
+    if len(key) > VALUE_MAX_KEY_LEN:
+        raise ValueError(f"{ctx}: invalid key: {key.hex()}")
+    return key
+
+
+def _check_value_quantity(q: int, ctx: str) -> int:
+    if not VALUE_QUANTITY_MIN <= q <= VALUE_QUANTITY_MAX:
+        raise ValueError(f"{ctx}: quantity out of bounds: {q}")
+    return q
+
+
+@dataclass(frozen=True)
+class BuiltinValue(Constant):
+    """
+    Multi-asset value: a map from currency symbol to a map from token name to quantity.
+    Stored as a canonical tuple of (currency, ((token, quantity), ...)) pairs, with
+    strictly ascending keys, no empty inner maps and no zero quantities.
+    Keys are at most 32 bytes and quantities are signed 128-bit integers.
+    Construct via build_value (validating) or BuiltinValue.from_dict (normalizing).
+    """
+
+    value: tuple = ()
+
+    @classmethod
+    def from_dict(cls, d: Dict[bytes, Dict[bytes, int]]) -> "BuiltinValue":
+        """Normalizing constructor: drops zero quantities and empty inner maps (upstream `pack`)"""
+        entries = []
+        for c in sorted(d):
+            inner = tuple((t, q) for t, q in sorted(d[c].items()) if q != 0)
+            if inner:
+                entries.append((c, inner))
+        return cls(tuple(entries))
+
+    def as_dict(self) -> Dict[bytes, Dict[bytes, int]]:
+        return {c: dict(inner) for c, inner in self.value}
+
+    def typestring(self, dialect=UPLCDialect.Plutus):
+        return "value"
+
+    def valuestring(self, dialect=UPLCDialect.Plutus):
+        outer = []
+        for c, inner in self.value:
+            tokens = ", ".join(f"(#{t.hex()}, {q})" for t, q in inner)
+            outer.append(f"(#{c.hex()}, [{tokens}])")
+        return f"[{', '.join(outer)}]"
+
+    def total_size(self) -> int:
+        """Number of (currency, token) pairs (upstream `totalSize`, the ValueTotalSize measure)"""
+        return sum(len(inner) for _, inner in self.value)
+
+    def outer_size(self) -> int:
+        """Number of currencies (upstream ValueOuterSize measure)"""
+        return len(self.value)
+
+    def max_inner_size(self) -> int:
+        return max((len(inner) for _, inner in self.value), default=0)
+
+    def outer_depth(self) -> int:
+        """upstream ValueOuterDepth measure: floor(log2(outer size)) + 1, and 1 for the empty value"""
+        return max(self.outer_size().bit_length(), 1)
+
+    def max_depth(self) -> int:
+        """upstream ValueMaxDepth measure: depth of the outer map plus depth of the largest inner map"""
+        return self.outer_size().bit_length() + self.max_inner_size().bit_length()
+
+    def has_negative(self) -> bool:
+        return any(q < 0 for _, inner in self.value for _, q in inner)
+
+    def ex_mem(self) -> int:
+        # upstream: ExMemoryUsage Value = ValueTotalSize
+        return self.total_size()
+
+
+def build_value(entries, ctx: str = "value") -> BuiltinValue:
+    """
+    Build a value from a list of (currency, [(token, quantity)]) entries, failing unless
+    keys are at most 32 bytes, quantities are in the signed 128-bit range and non-zero,
+    currencies and tokens (per currency) are strictly ascending and no token list is empty.
+    This corresponds to upstream `buildValueWith` (used by the parser, flat decoder and unValueData).
+    """
+    res = []
+    prev_c = None
+    for c, inner_entries in entries:
+        _check_value_key(c, ctx)
+        if prev_c is not None and not prev_c < c:
+            raise ValueError(f"{ctx}: currency symbols not strictly ascending")
+        prev_c = c
+        inner = []
+        prev_t = None
+        for t, q in inner_entries:
+            _check_value_key(t, ctx)
+            _check_value_quantity(q, ctx)
+            if prev_t is not None and not prev_t < t:
+                raise ValueError(f"{ctx}: token names not strictly ascending")
+            prev_t = t
+            if q == 0:
+                raise ValueError(f"{ctx}: zero quantity")
+            inner.append((t, q))
+        if not inner:
+            raise ValueError(f"{ctx}: empty inner map")
+        res.append((c, tuple(inner)))
+    return BuiltinValue(tuple(res))
 
 
 @dataclass(frozen=True)
@@ -955,8 +1066,20 @@ class BuiltInFun(Enum):
     # BLS12_381 multi scalar multiplication
     Bls12_381_G1_MultiScalarMul = 92
     Bls12_381_G2_MultiScalarMul = 93
+    # Values
+    InsertCoin = 94
+    LookupCoin = 95
+    UnionValue = 96
+    ValueContains = 97
+    ValueData = 98
+    UnValueData = 99
+    ScaleValue = 100
     # Batch 7
     MultiIndexArray = 101
+    Policies = 102
+    AssetCount = 103
+    KeepPolicies = 104
+    DropPolicies = 105
 
 
 # Builtin names (as printed by the reference implementation) that differ from
@@ -1348,6 +1471,141 @@ def _multi_scalar_mul(element_type, zero):
     return multi_scalar_mul
 
 
+def _delete_coin(c: bytes, t: bytes, v: BuiltinValue) -> BuiltinValue:
+    d = v.as_dict()
+    if t in d.get(c, {}):
+        del d[c][t]
+    return BuiltinValue.from_dict(d)
+
+
+def _insert_coin(
+    c: BuiltinByteString, t: BuiltinByteString, q: BuiltinInteger, v: BuiltinValue
+):
+    if q.value == 0:
+        # no key validation in this case
+        return _delete_coin(c.value, t.value, v)
+    _check_value_key(c.value, "insertCoin")
+    _check_value_key(t.value, "insertCoin")
+    _check_value_quantity(q.value, "insertCoin")
+    d = v.as_dict()
+    d.setdefault(c.value, {})[t.value] = q.value
+    return BuiltinValue.from_dict(d)
+
+
+def _lookup_coin(c: BuiltinByteString, t: BuiltinByteString, v: BuiltinValue):
+    return BuiltinInteger(v.as_dict().get(c.value, {}).get(t.value, 0))
+
+
+def _union_value(a: BuiltinValue, b: BuiltinValue):
+    d = a.as_dict()
+    for c, inner in b.value:
+        d_inner = d.setdefault(c, {})
+        for t, q in inner:
+            d_inner[t] = _check_value_quantity(d_inner.get(t, 0) + q, "unionValue")
+    return BuiltinValue.from_dict(d)
+
+
+def _value_contains(a: BuiltinValue, b: BuiltinValue):
+    if a.has_negative():
+        raise ValueError("valueContains: first value contains negative amounts")
+    if b.has_negative():
+        raise ValueError("valueContains: second value contains negative amounts")
+    d = a.as_dict()
+    return BuiltinBool(
+        all(q <= d.get(c, {}).get(t, 0) for c, inner in b.value for t, q in inner)
+    )
+
+
+VALUE_DATA_MAX_SIZE = 40_000
+
+
+def _value_data(v: BuiltinValue):
+    if v.total_size() > VALUE_DATA_MAX_SIZE:
+        raise ValueError(
+            f"valueData: maximum input size ({VALUE_DATA_MAX_SIZE}) exceeded"
+        )
+    return PlutusMap(
+        {
+            PlutusByteString(c): PlutusMap(
+                {PlutusByteString(t): PlutusInteger(q) for t, q in inner}
+            )
+            for c, inner in v.value
+        }
+    )
+
+
+def _un_value_data(d: PlutusData):
+    def un_map(x):
+        if not isinstance(x, PlutusMap):
+            raise ValueError("unValueData: non-Map constructor")
+        return x.value.items()
+
+    def un_b(x):
+        if not isinstance(x, PlutusByteString):
+            raise ValueError("unValueData: non-B constructor")
+        return x.value
+
+    def un_i(x):
+        if not isinstance(x, PlutusInteger):
+            raise ValueError("unValueData: non-I constructor")
+        return x.value
+
+    return build_value(
+        [
+            (un_b(c), [(un_b(t), un_i(q)) for t, q in un_map(inner)])
+            for c, inner in un_map(d)
+        ],
+        "unValueData",
+    )
+
+
+def _scale_value(s: BuiltinInteger, v: BuiltinValue):
+    return BuiltinValue.from_dict(
+        {
+            c: {t: _check_value_quantity(s.value * q, "scaleValue") for t, q in inner}
+            for c, inner in v.value
+        }
+    )
+
+
+POLICY_FILTER_MAX_IDS = 256
+
+
+def _policy_ids(ps: BuiltinList, name: str):
+    assert isinstance(
+        ps.sample_value, BuiltinByteString
+    ), f"{name}: expected a list of bytestrings"
+    if len(ps.values) > POLICY_FILTER_MAX_IDS:
+        raise ValueError(
+            f"{name}: maximum number of policy ids ({POLICY_FILTER_MAX_IDS}) exceeded"
+        )
+    return {p.value for p in ps.values}
+
+
+def _keep_policies(ps: BuiltinList, v: BuiltinValue):
+    keep = _policy_ids(ps, "keepPolicies")
+    return BuiltinValue(tuple((c, inner) for c, inner in v.value if c in keep))
+
+
+def _drop_policies(ps: BuiltinList, v: BuiltinValue):
+    drop = _policy_ids(ps, "dropPolicies")
+    return BuiltinValue(tuple((c, inner) for c, inner in v.value if c not in drop))
+
+
+def data_node_count(d: PlutusData) -> int:
+    """upstream DataNodeCount measure: the number of nodes in a Data object"""
+    if isinstance(d, PlutusConstr):
+        return 1 + sum(data_node_count(f) for f in d.fields)
+    if isinstance(d, PlutusList):
+        return 1 + sum(data_node_count(f) for f in d.value)
+    if isinstance(d, PlutusMap):
+        return 1 + sum(
+            data_node_count(k) + data_node_count(x) for k, x in d.value.items()
+        )
+    assert isinstance(d, (PlutusInteger, PlutusByteString)), f"Unexpected data {d}"
+    return 1
+
+
 two_ints = typechecked(BuiltinInteger, BuiltinInteger)
 two_bytestrings = typechecked(BuiltinByteString, BuiltinByteString)
 two_strings = typechecked(BuiltinString, BuiltinString)
@@ -1589,6 +1847,56 @@ BuiltInFunEvalMap = {
     BuiltInFun.Bls12_381_G2_MultiScalarMul: typechecked(BuiltinList, BuiltinList)(
         _multi_scalar_mul(BuiltinBLS12381G2Element, lambda: pyblst().BlstP2Element())
     ),
+    BuiltInFun.InsertCoin: typechecked(
+        BuiltinByteString, BuiltinByteString, BuiltinInteger, BuiltinValue
+    )(_insert_coin),
+    BuiltInFun.LookupCoin: typechecked(
+        BuiltinByteString, BuiltinByteString, BuiltinValue
+    )(_lookup_coin),
+    BuiltInFun.UnionValue: typechecked(BuiltinValue, BuiltinValue)(_union_value),
+    BuiltInFun.ValueContains: typechecked(BuiltinValue, BuiltinValue)(_value_contains),
+    BuiltInFun.ValueData: typechecked(BuiltinValue)(_value_data),
+    BuiltInFun.UnValueData: typechecked(PlutusData)(_un_value_data),
+    BuiltInFun.ScaleValue: typechecked(BuiltinInteger, BuiltinValue)(_scale_value),
+    BuiltInFun.Policies: typechecked(BuiltinValue)(
+        lambda v: BuiltinList(
+            [BuiltinByteString(c) for c, _ in v.value], BuiltinByteString(b"")
+        )
+    ),
+    BuiltInFun.AssetCount: typechecked(BuiltinValue)(
+        lambda v: BuiltinInteger(v.total_size())
+    ),
+    BuiltInFun.KeepPolicies: typechecked(BuiltinList, BuiltinValue)(_keep_policies),
+    BuiltInFun.DropPolicies: typechecked(BuiltinList, BuiltinValue)(_drop_policies),
+}
+
+_VALUE_ARG_SIZES = {
+    # ByteString, ByteString, Integer, ValueMaxDepth
+    BuiltInFun.InsertCoin: lambda args: [
+        args[0].ex_mem(),
+        args[1].ex_mem(),
+        args[2].ex_mem(),
+        args[3].max_depth(),
+    ],
+    # ByteString, ByteString, ValueMaxDepth
+    BuiltInFun.LookupCoin: lambda args: [
+        args[0].ex_mem(),
+        args[1].ex_mem(),
+        args[2].max_depth(),
+    ],
+    # DataNodeCount
+    BuiltInFun.UnValueData: lambda args: [data_node_count(args[0])],
+    # ValueOuterSize
+    BuiltInFun.Policies: lambda args: [args[0].outer_size()],
+    # [ByteString] (list length), ValueOuterDepth
+    BuiltInFun.KeepPolicies: lambda args: [
+        len(args[0].values),
+        args[1].outer_depth(),
+    ],
+    BuiltInFun.DropPolicies: lambda args: [
+        len(args[0].values),
+        args[1].outer_depth(),
+    ],
 }
 
 SAT_INT_MAX = (1 << 63) - 1
@@ -1634,6 +1942,7 @@ BuiltInFunArgSizeMap: Dict[BuiltInFun, typing.Callable[[List[AST]], List[int]]] 
         len(args[1].values),
     ],
 }
+BuiltInFunArgSizeMap.update(_VALUE_ARG_SIZES)
 
 
 BuiltInFunForceMap = defaultdict(int)
