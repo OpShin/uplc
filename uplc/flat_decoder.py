@@ -239,6 +239,8 @@ class UplcDeserializer:
             if container_type == 5:
                 list_type = self.sample_value(type_list)
                 return BuiltinList([], list_type)
+            elif container_type == 12:
+                return BuiltinArray([], self.sample_value(type_list))
             else:
                 assert container_type == 7, "Unexpected type tag"
                 container_type = type_list.pop(0)
@@ -273,6 +275,11 @@ class UplcDeserializer:
                 type_reader = self.construct_typed_reader(type_list)
 
                 return lambda: BuiltinList(self.read_list(type_reader), list_type)
+            elif container_type == 12:
+                array_type = self.sample_value(type_list.copy())
+                type_reader = self.construct_typed_reader(type_list)
+
+                return lambda: BuiltinArray(self.read_list(type_reader), array_type)
             else:
                 assert container_type == 7, "Unexpected type tag"
                 container_type = type_list.pop(0)

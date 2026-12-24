@@ -2095,3 +2095,51 @@ class MiscTest(unittest.TestCase):
         program = parse(f"(program 1.1.0 {term})")
         res = eval(program).result
         self.assertIsInstance(res, RuntimeError)
+
+    @parameterized.expand(
+        [
+            "(con (array integer) [1, -2, 3])",
+            "(con (array bool) [])",
+            "(con (array (list (pair integer data))) [[(1, I 2)], []])",
+            "(con (list (array bytestring)) [[#00, #], []])",
+            "(builtin expModInteger)",
+            "(builtin dropList)",
+            "(builtin lengthOfArray)",
+            "(builtin listToArray)",
+            "(builtin indexArray)",
+            "(builtin bls12_381_G1_multiScalarMul)",
+            "(builtin bls12_381_G2_multiScalarMul)",
+            "(builtin multiIndexArray)",
+        ]
+    )
+    def test_flat_roundtrip_arrays_and_new_builtins(self, term):
+        p = parse(f"(program 1.1.0 {term})")
+        self.assertEqual(dumps(unflatten(flatten(p))), dumps(p))
+
+    def test_flat_array_type_tag(self):
+        # array types are encoded as the application of type tag 12 (ProtoArray)
+        # like lists (tag 5): [7, 12, elem] vs [7, 5, elem]
+        # version 1.1.0 | term tag 0100 | types 1 0111 1 1100 1 0000 0 | value 1 00000010 0 | pad
+        arr = flatten(parse("(program 1.1.0 (con (array integer) [1]))"))
+        self.assertEqual(arr.hex(), "470101004bf20811")
+        lst = flatten(parse("(program 1.1.0 (con (list integer) [1]))"))
+        self.assertEqual(lst.hex(), "470101004bd60811")
+
+    @parameterized.expand(
+        [
+            (BuiltInFun.ExpModInteger, 87),
+            (BuiltInFun.DropList, 88),
+            (BuiltInFun.LengthOfArray, 89),
+            (BuiltInFun.ListToArray, 90),
+            (BuiltInFun.IndexArray, 91),
+            (BuiltInFun.Bls12_381_G1_MultiScalarMul, 92),
+            (BuiltInFun.Bls12_381_G2_MultiScalarMul, 93),
+            (BuiltInFun.MultiIndexArray, 101),
+        ]
+    )
+    def test_new_builtin_flat_tags(self, builtin, tag):
+        self.assertEqual(builtin.value, tag)
+
+    def test_case_on_array_fails(self):
+        program = parse("(program 1.1.0 (case (con (array integer) [1]) (lam x x)))")
+        self.assertIsInstance(eval(program).result, Exception)
