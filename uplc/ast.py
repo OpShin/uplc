@@ -428,7 +428,8 @@ class BuiltinPair(Constant):
         return f"({self.l_value.valuestring(dialect=dialect)}, {self.r_value.valuestring(dialect=dialect)})"
 
     def ex_mem(self) -> int:
-        return self.l_value.ex_mem() + self.r_value.ex_mem()
+        # the reference implementation never costs pairs by size and sets this to maxBound
+        return 2**63 - 1
 
     def __getitem__(self, item):
         if isinstance(item, int):
@@ -464,7 +465,8 @@ class BuiltinList(Constant):
         return f"[{', '.join(v.valuestring(dialect=dialect) for v in self.values)}]"
 
     def ex_mem(self) -> int:
-        return sum(v.ex_mem() for v in self.values)
+        # lists are costed by their length
+        return len(self.values)
 
     def __add__(self, other):
         assert isinstance(other, BuiltinList), "Can only append two lists"

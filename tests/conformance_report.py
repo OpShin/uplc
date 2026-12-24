@@ -17,6 +17,7 @@ from uplc import parse, dumps, UPLCDialect, eval
 from uplc.cost_model import Budget
 from uplc.transformer import unique_variables
 from uplc.transformer.discharge import discharge
+from tests.test_acceptance import CONFORMANCE_EVAL_KWARGS
 
 # older upstream test cases use "parse error"
 PARSE_ERRORS = ("parse error", "parse/decode error")
@@ -44,9 +45,14 @@ def check(dirpath):
         if expected in PARSE_ERRORS:
             return None
         return f"parse: {type(e).__name__}: {str(e)[:60]}"
+    res = eval(program, **CONFORMANCE_EVAL_KWARGS)
+    if isinstance(res.result, unique_variables.FreeVariableError):
+        # the reference implementation rejects free variables before evaluation
+        if expected in PARSE_ERRORS:
+            return None
+        return f"scope: {res.result}"
     if expected in PARSE_ERRORS:
         return "parse: accepted but should fail"
-    res = eval(program)
     if isinstance(res.result, Exception):
         if expected == "evaluation failure":
             return None

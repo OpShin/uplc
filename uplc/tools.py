@@ -133,11 +133,15 @@ def dumps(u: AST, dialect=UPLCDialect.Plutus):
 def compile(
     x: Program,
     config=DEFAULT_CONFIG,
+    protocol_version: int = CURRENT_MAINNET_PROTOCOL_VERSION,
+    plutus_version: PlutusVersion = PlutusVersion.PlutusV3,
 ) -> Program:
     """
     Returns compiled UPLC code in... UPLC
     This is useful for applying low-level optimizations to the program
     :param x: the program to compile
+    :param protocol_version: the protocol version the program will be evaluated in (relevant for constant folding)
+    :param plutus_version: the ledger language the program will be evaluated in (relevant for constant folding)
     """
     # pre-processing: ensure that the input has unique variable names for later steps
     for step in [
@@ -151,7 +155,9 @@ def compile(
             (
                 PreEvaluationOptimizer(
                     skip_traces=config.constant_folding_keep_traces is None
-                    or config.constant_folding_keep_traces
+                    or config.constant_folding_keep_traces,
+                    protocol_version=protocol_version,
+                    plutus_version=plutus_version,
                 )
                 if config.constant_folding
                 else NoOp()

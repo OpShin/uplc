@@ -439,10 +439,17 @@ class Machine:
                 if eval_fun.__code__.co_argcount == len(function.bound_arguments) + 1:
                     arguments = [*function.bound_arguments, argument]
                     self.check_builtin_arguments(function.builtin, arguments)
+                    try:
+                        sizes = self.builtin_argument_sizes(function.builtin, arguments)
+                    except Exception as e:
+                        # size measures fail for arguments of the wrong type
+                        raise RuntimeError(
+                            f"Invalid arguments for builtin {function.builtin}: {arguments}"
+                        ) from e
                     cost = budget_cost_of_op_on_model(
                         self.builtin_cost_model,
                         function.builtin,
-                        *self.builtin_argument_sizes(function.builtin, arguments),
+                        *sizes,
                         values=arguments,
                     )
                     self.spend_budget(cost)
