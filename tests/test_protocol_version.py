@@ -202,11 +202,16 @@ class ProtocolVersionTest(unittest.TestCase):
                 Apply(BuiltIn(BuiltInFun.Sha2_256), BuiltinByteString(bytes(n))),
             )
 
-        for pv in (PV.CHANG, PV.VAN_ROSSEM, PV.DIJKSTRA):
-            self.assertIsInstance(
-                eval(sha(65536), protocol_version=pv).result, BuiltinByteString
-            )
-            assert_fails(self, eval(sha(65537), protocol_version=pv).result)
+        # bounded from PV11 on (variants D-G, as in released plutus 1.71 - 1.73)
+        for pv in (PV.CHANG, PV.PLOMIN, PV.VAN_ROSSEM, PV.DIJKSTRA):
+            for ll in (LL.PlutusV1, LL.PlutusV3):
+                kw = dict(protocol_version=pv, plutus_version=ll)
+                self.assertIsInstance(eval(sha(65536), **kw).result, BuiltinByteString)
+                res = eval(sha(65537), **kw).result
+                if pv >= PV.VAN_ROSSEM:
+                    assert_fails(self, res)
+                else:
+                    self.assertIsInstance(res, BuiltinByteString)
 
     def test_string_costing(self):
         # strings are costed by number of code points before PV11, by utf8 bytes // 4 afterwards

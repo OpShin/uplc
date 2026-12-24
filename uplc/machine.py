@@ -22,6 +22,7 @@ from .protocol_version import (
     INTEGER_BOUNDED_VARIANTS,
     INTEGER_BOUNDED_ARGUMENTS,
     BYTESTRING_BOUNDED_ARGUMENTS,
+    BYTESTRING_BOUNDED_VARIANTS,
     MIN_BOUND_INTEGER,
     MAX_BOUND_INTEGER,
     MAX_BOUND_BYTESTRING,
@@ -406,6 +407,8 @@ class Machine:
                     MIN_BOUND_INTEGER <= arg.value <= MAX_BOUND_INTEGER
                 ):
                     raise RuntimeError(f"Integer out of bounds in {builtin.name}")
+        if self.semantics_variant not in BYTESTRING_BOUNDED_VARIANTS:
+            return
         for i in BYTESTRING_BOUNDED_ARGUMENTS.get(builtin.name, ()):
             arg = arguments[i]
             if (

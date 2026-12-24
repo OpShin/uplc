@@ -321,7 +321,13 @@ INTEGER_BOUNDED_ARGUMENTS: Dict[str, Tuple[int, ...]] = {
     "ConsByteString": (0,),
 }
 
-# argument positions unlifted as CByteString (length <= 65536) in all variants
+# variants in which bytestring arguments are unlifted as CByteString (length <= 65536).
+# Released plutus (1.71 - 1.73) uses D-G; plutus master (#8059, unreleased) applies it to all variants.
+BYTESTRING_BOUNDED_VARIANTS = frozenset(
+    {SemanticsVariant.D, SemanticsVariant.E, SemanticsVariant.F, SemanticsVariant.G}
+)
+
+# argument positions unlifted as CByteString in the bytestring bounded variants
 BYTESTRING_BOUNDED_ARGUMENTS: Dict[str, Tuple[int, ...]] = {
     "AppendByteString": (0, 1),
     "ConsByteString": (1,),
