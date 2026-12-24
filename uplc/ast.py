@@ -724,18 +724,83 @@ class PlutusList(PlutusData):
         return sum(v.ex_mem() for v in self.value)
 
 
+class MapPairs:
+    """
+    Immutable ordered list of key-value pairs with a read-only dict-like interface.
+    Unlike a dict, duplicate keys are kept and equality depends on the order.
+    Lookups by key return the value of the first matching pair.
+    """
+
+    __slots__ = ("_pairs",)
+
+    def __init__(self, pairs=()):
+        if isinstance(pairs, MapPairs):
+            pairs = pairs._pairs
+        elif hasattr(pairs, "items"):
+            pairs = pairs.items()
+        object.__setattr__(self, "_pairs", tuple((k, v) for k, v in pairs))
+
+    def __setattr__(self, key, value):
+        raise AttributeError("MapPairs is immutable")
+
+    def items(self):
+        return self._pairs
+
+    def keys(self):
+        return tuple(k for k, _ in self._pairs)
+
+    def values(self):
+        return tuple(v for _, v in self._pairs)
+
+    def __iter__(self):
+        return iter(self.keys())
+
+    def __len__(self):
+        return len(self._pairs)
+
+    def __contains__(self, key):
+        return any(k == key for k, _ in self._pairs)
+
+    def __getitem__(self, key):
+        for k, v in self._pairs:
+            if k == key:
+                return v
+        raise KeyError(key)
+
+    def get(self, key, default=None):
+        for k, v in self._pairs:
+            if k == key:
+                return v
+        return default
+
+    def __eq__(self, other):
+        if isinstance(other, MapPairs):
+            return self._pairs == other._pairs
+        if hasattr(other, "items"):
+            return self._pairs == MapPairs(other)._pairs
+        return NotImplemented
+
+    def __hash__(self):
+        return hash(self._pairs)
+
+    def __repr__(self):
+        return f"MapPairs({list(self._pairs)!r})"
+
+
 @dataclass(frozen=True, eq=True)
 class PlutusMap(PlutusData):
-    value: Union[Dict[PlutusData, PlutusData], frozendict.frozendict]
+    """
+    A Data map: an ordered list of key-value pairs, which may contain duplicate keys
+    (as in the reference implementation). Accepts a dict or an iterable of pairs.
+    """
+
+    value: "MapPairs"
 
     def __post_init__(self):
-        frozen_value = frozendict.frozendict(self.value)
-        object.__setattr__(self, "value", frozen_value)
+        object.__setattr__(self, "value", MapPairs(self.value))
 
     def to_cbor(self):
-        return frozendict.frozendict(
-            {k.to_cbor(): v.to_cbor() for k, v in self.value.items()}
-        )
+        return self.value
 
     def to_json(self):
         return {
@@ -804,6 +869,13 @@ def default_encoder(
             encoder.encode(item)
         encoder.write(b"\xff")
         return
+    if isinstance(value, MapPairs):
+        # definite length map, keeping duplicate keys and the order
+        encoder.encode_length(5, len(value))
+        for k, v in value.items():
+            encoder.encode(k)
+            encoder.encode(v)
+        return
     if isinstance(value, frozendict.frozendict):
         encoder.encode(dict(value))
         return
@@ -818,7 +890,7 @@ def default_encoder(
         # requires encoding bytes as indefinite byte sequence where each chunk is at most 64 bytes long
         byts = value.value
     elif isinstance(value, PlutusInteger):
-        if -(2**64) < value.value < 2**64 - 1:
+        if -(2**64) <= value.value <= 2**64 - 1:
             encoder.encode(value.value)
             return
         if value.value >= 0:
@@ -830,7 +902,7 @@ def default_encoder(
     else:
         encoder.encode(value)
         return
-    if len(byts) < 64:
+    if len(byts) <= 64:
         encoder.encode(byts)
         return
     encoder.write(b"\x5f")
@@ -879,9 +951,131 @@ def data_from_cbortag(cbor) -> PlutusData:
     raise NotImplementedError(f"Unknown cbor type notation in {cbor}")
 
 
+class _DataCborDecoder:
+    """
+    Decodes CBOR encoded Data like decodeData in PlutusCore/Data.hs
+    (keeps duplicate map keys, enforces the 64 byte limit on bytestring chunks)
+    """
+
+    def __init__(self, b: bytes):
+        self.b = b
+        self.pos = 0
+
+    def byte(self) -> int:
+        if self.pos >= len(self.b):
+            raise ValueError("Unexpected end of CBOR input")
+        x = self.b[self.pos]
+        self.pos += 1
+        return x
+
+    def head(self):
+        """Returns (major type, argument); argument is None for indefinite length"""
+        ib = self.byte()
+        major, info = ib >> 5, ib & 0x1F
+        if info < 24:
+            return major, info
+        if info <= 27:
+            n = 1 << (info - 24)
+            if self.pos + n > len(self.b):
+                raise ValueError("Unexpected end of CBOR input")
+            arg = int.from_bytes(self.b[self.pos : self.pos + n], "big")
+            self.pos += n
+            return major, arg
+        if info == 31 and major in (2, 3, 4, 5, 7):
+            return major, None
+        raise ValueError(f"Invalid CBOR initial byte {ib:#x}")
+
+    def peek_break(self) -> bool:
+        if self.pos < len(self.b) and self.b[self.pos] == 0xFF:
+            self.pos += 1
+            return True
+        return False
+
+    def chunk(self, n: int) -> bytes:
+        """The payload of a definite length bytestring whose head (length n) was read"""
+        if n > 64:
+            raise ValueError("ByteString exceeds 64 bytes")
+        if self.pos + n > len(self.b):
+            raise ValueError("Unexpected end of CBOR input")
+        res = self.b[self.pos : self.pos + n]
+        self.pos += n
+        return res
+
+    def bytestring(self, n) -> bytes:
+        """A bytestring whose head (length n, None if indefinite) was read"""
+        if n is not None:
+            return self.chunk(n)
+        chunks = []
+        while not self.peek_break():
+            major, cn = self.head()
+            if major != 2 or cn is None:
+                raise ValueError("Expected a definite length bytestring chunk")
+            chunks.append(self.chunk(cn))
+        return b"".join(chunks)
+
+    def sequence(self, n, item):
+        res = []
+        if n is None:
+            while not self.peek_break():
+                res.append(item())
+        else:
+            for _ in range(n):
+                res.append(item())
+        return res
+
+    def data(self) -> PlutusData:
+        major, n = self.head()
+        if major == 0:
+            return PlutusInteger(n)
+        if major == 1:
+            return PlutusInteger(-1 - n)
+        if major == 2:
+            return PlutusByteString(self.bytestring(n))
+        if major == 4:
+            return PlutusList(frozenlist(self.sequence(n, self.data)))
+        if major == 5:
+            return PlutusMap(self.sequence(n, lambda: (self.data(), self.data())))
+        if major == 6:
+            if n in (2, 3):
+                bmajor, bn = self.head()
+                if bmajor != 2:
+                    raise ValueError("Bignum must contain a byte string")
+                i = int.from_bytes(self.bytestring(bn), "big")
+                return PlutusInteger(i if n == 2 else -1 - i)
+            if n == 102:
+                ln_major, ln = self.head()
+                if ln_major != 4:
+                    raise ValueError("Expected a list in constructor encoding")
+                i_major, i = self.head()
+                if i_major != 0 or i is None:
+                    raise ValueError("Expected an unsigned integer constructor tag")
+                fields = self.list_of_data()
+                if ln is None:
+                    if not self.peek_break():
+                        raise ValueError("Expected exactly two elements")
+                elif ln != 2:
+                    raise ValueError("Expected exactly two elements")
+                return PlutusConstr(i, fields)
+            if 121 <= n < 128:
+                return PlutusConstr(n - 121, self.list_of_data())
+            if 1280 <= n < 1401:
+                return PlutusConstr(n - 1280 + 7, self.list_of_data())
+            raise ValueError(f"Unrecognized tag {n}")
+        raise ValueError(f"Unrecognized CBOR major type {major}")
+
+    def list_of_data(self):
+        major, n = self.head()
+        if major != 4:
+            raise ValueError("Expected a list")
+        return frozenlist(self.sequence(n, self.data))
+
+
 def data_from_cbor(cbor: bytes) -> PlutusData:
-    raw_datum = cbor2.loads(cbor)
-    return data_from_cbortag(raw_datum)
+    decoder = _DataCborDecoder(cbor)
+    res = decoder.data()
+    if decoder.pos != len(cbor):
+        raise ValueError("Trailing bytes after CBOR encoded data")
+    return res
 
 
 def data_from_json_dict(d: dict) -> PlutusData:
@@ -914,12 +1108,10 @@ def data_from_json_dict(d: dict) -> PlutusData:
             d["map"], list
         ), "Expected a list in 'map' field (entries are dicts with field 'k' and 'v')"
         return PlutusMap(
-            frozendict.frozendict(
-                {
-                    data_from_json_dict(m["k"]): data_from_json_dict(m["v"])
-                    for m in d["map"]
-                }
-            )
+            [
+                (data_from_json_dict(m["k"]), data_from_json_dict(m["v"]))
+                for m in d["map"]
+            ]
         )
     raise NotImplementedError(f"Unknown JSON notation in {d}")
 
@@ -1261,7 +1453,7 @@ def _MkCons(x, xs):
 def _MapData(x):
     assert isinstance(x, BuiltinList), "Can only map over a list"
     assert isinstance(x.sample_value, BuiltinPair), "Can only map over a list of pairs"
-    return PlutusMap({p.l_value: p.r_value for p in x.values})
+    return PlutusMap([(p.l_value, p.r_value) for p in x.values])
 
 
 def _int_to_bytestring_endianness(
