@@ -2009,3 +2009,89 @@ class MiscTest(unittest.TestCase):
         with self.assertRaises(ValueError) as context:
             data_from_json(param)
         self.assertIn("expected a list", str(context.exception).lower())
+
+    @parameterized.expand(
+        [
+            ("(case (con unit ()) (con integer 42))", BuiltinInteger(42)),
+            (
+                "(case (con bool False) (con integer 0) (error))",
+                BuiltinInteger(0),
+            ),
+            (
+                "(case (con bool True) (error) (con integer 1))",
+                BuiltinInteger(1),
+            ),
+            ("(case (con bool False) (con integer 0))", BuiltinInteger(0)),
+            (
+                "(case (con integer 0) (con integer 42) (error))",
+                BuiltinInteger(42),
+            ),
+            (
+                "(case (con integer 1) (error) (con integer 43) (error))",
+                BuiltinInteger(43),
+            ),
+            (
+                "(case (con (list integer) [1, 2, 3]) (lam x (lam xs x)) (error))",
+                BuiltinInteger(1),
+            ),
+            (
+                "(case (con (list integer) [1, 2, 3]) (lam x (lam xs xs)) (error))",
+                BuiltinList([BuiltinInteger(2), BuiltinInteger(3)]),
+            ),
+            (
+                "(case (con (list integer) [1]) (lam x (lam xs xs)))",
+                BuiltinList([], BuiltinInteger(0)),
+            ),
+            (
+                "(case (con (list integer) []) (lam x (lam xs (error))) (con integer -1))",
+                BuiltinInteger(-1),
+            ),
+            (
+                "(case (con (list integer) [1, 2, 3]) (lam x (lam xs x)))",
+                BuiltinInteger(1),
+            ),
+            (
+                "(case (con (pair integer bool) (42, False)) (lam l (lam r l)))",
+                BuiltinInteger(42),
+            ),
+            (
+                "(case (con (pair integer bool) (42, False)) (lam l (lam r r)))",
+                BuiltinBool(False),
+            ),
+        ]
+    )
+    def test_case_builtins(self, term, expected):
+        program = parse(f"(program 1.1.0 {term})")
+        res = eval(program).result
+        self.assertEqual(res, expected)
+
+    @parameterized.expand(
+        [
+            "(case (con unit ()))",
+            "(case (con unit ()) (con integer 1) (con integer 2))",
+            "(case (con bool False))",
+            "(case (con bool True) (con integer 0))",
+            "(case (con bool False) (con integer 0) (con integer 1) (con integer 2))",
+            "(case (con bool True) (con integer 0) (con integer 1) (con integer 2))",
+            "(case (con integer 0))",
+            "(case (con integer 3) (con integer 42) (con integer 43) (con integer 44))",
+            "(case (con integer -1) (con integer 42) (con integer 43) (con integer 44))",
+            "(case (con (list integer) []))",
+            "(case (con (list integer) []) (lam x (lam xs x)))",
+            "(case (con (list integer) [1]) (lam x (lam xs x)) (con integer 0) (con integer 1))",
+            "(case (con (list integer) [1, 2]) (con integer -1))",
+            "(case (con (list integer) [1, 2]) (con integer -1) (con integer -1))",
+            "(case (con (pair integer bool) (42, False)))",
+            "(case (con (pair integer bool) (42, False)) (lam l (lam r r)) (lam l (lam r r)))",
+            "(case (con (pair integer bool) (42, False)) (lam l l))",
+            '(case (con string "a") (con integer 0))',
+            "(case (con bytestring #ab) (con integer 0))",
+            "(case (con data (Constr 0 [])) (lam fs fs))",
+            "(case (con data (I 42)) (con integer 0))",
+            "(case (lam x x) (lam x x) (lam x x))",
+        ]
+    )
+    def test_case_builtins_errors(self, term):
+        program = parse(f"(program 1.1.0 {term})")
+        res = eval(program).result
+        self.assertIsInstance(res, RuntimeError)
