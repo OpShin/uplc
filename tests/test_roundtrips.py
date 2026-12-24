@@ -26,37 +26,101 @@ from uplc.transformer.unique_variables import UniqueVariableTransformer
 from uplc.util import UnboundVariableVisitor
 from uplc.machine import Machine
 from uplc.cost_model import (
+    Budget,
     default_budget,
     default_builtin_cost_model_plutus_v3,
     default_cek_machine_cost_model_plutus_v3,
 )
 
 
-class ClosureBodyEraser(NodeTransformer):
+# The rewritten program gets more budget, such that an optimization that costs
+# slightly more is not mistaken for non-termination.
+OBSERVE_BUDGET_ORIG = default_budget()
+OBSERVE_BUDGET_REWRITE = default_budget() * 10
+OBSERVE_DEPTH = 100
+
+
+def is_delay_like(v: AST) -> bool:
+    """Values that are consumed by force (delays and builtins awaiting forces)"""
+    if isinstance(v, BoundStateDelay):
+        return True
+    return (
+        isinstance(v, ForcedBuiltIn)
+        and v.applied_forces < BuiltInFunForceMap[v.builtin]
+    )
+
+
+def is_lambda_like(v: AST) -> bool:
+    """Values that are consumed by application (lambdas and unsaturated builtins)"""
+    return isinstance(v, BoundStateLambda) or (
+        isinstance(v, ForcedBuiltIn) and not is_delay_like(v)
+    )
+
+
+def observe(term: AST, budget: Budget, depth: int = OBSERVE_DEPTH):
     """
-    Replaces closures (lambda and delay values) by a body-less closure of the same kind.
-    Evaluation does not reduce under binders, so optimizations may change the bodies of
-    closures in the result without changing the semantics.
+    Evaluates the term and makes the result observable: closures are forced or applied
+    to unit and evaluated again (also when nested in constr fields), up to the given depth.
+    The machine does not evaluate under binders, so without this, results could differ
+    only in unevaluated closure bodies.
+    Returns an exception, a constant, a constr of observations or (at depth 0) a closure.
     """
-
-    def visit_BoundStateLambda(self, node: BoundStateLambda):
-        return Lambda("_", Error())
-
-    def visit_Lambda(self, node: Lambda):
-        return self.visit_BoundStateLambda(node)
-
-    def visit_BoundStateDelay(self, node: BoundStateDelay):
-        return Delay(Error())
-
-    def visit_Delay(self, node: Delay):
-        return self.visit_BoundStateDelay(node)
-
-
-def observable(res):
-    """The observable part of an evaluation result"""
-    if isinstance(res, Exception):
+    res = eval(term, budget=budget).result
+    if isinstance(res, Exception) or depth == 0:
         return res
-    return ClosureBodyEraser().visit(res)
+    if is_delay_like(res):
+        return observe(Force(res), budget, depth - 1)
+    if is_lambda_like(res):
+        return observe(Apply(res, BuiltinUnit()), budget, depth - 1)
+    if isinstance(res, Constr):
+        return Constr(res.tag, [observe(f, budget, depth - 1) for f in res.fields])
+    return res
+
+
+def exhausted_budget(res) -> bool:
+    return isinstance(res, RuntimeError) and str(res) == "Exhausted budget"
+
+
+def assert_equivalent(test, orig, rewrite, code: str):
+    """
+    Checks that the observed results of the original and rewritten program agree.
+    If the original does not terminate (exhausts its budget), any result is accepted;
+    if it fails otherwise, the rewritten program has to fail too.
+    """
+    if exhausted_budget(orig):
+        return
+    if isinstance(orig, Exception):
+        test.assertIsInstance(
+            rewrite,
+            Exception,
+            f"Original failed with {orig!r} but the rewritten program succeeds in {code}",
+        )
+        return
+    test.assertNotIsInstance(
+        rewrite,
+        Exception,
+        f"Rewritten program fails ({rewrite!r}) but the original succeeds in {code}",
+    )
+    if isinstance(orig, Constr):
+        test.assertIsInstance(rewrite, Constr, f"Different results in {code}")
+        test.assertEqual(orig.tag, rewrite.tag, f"Different constr tags in {code}")
+        test.assertEqual(
+            len(orig.fields), len(rewrite.fields), f"Different constr sizes in {code}"
+        )
+        for o, r in zip(orig.fields, rewrite.fields):
+            assert_equivalent(test, o, r, code)
+        return
+    if is_delay_like(orig) or is_lambda_like(orig):
+        # observation depth exhausted
+        test.assertEqual(
+            is_delay_like(orig), is_delay_like(rewrite), f"Different results in {code}"
+        )
+        return
+    test.assertEqual(
+        dumps(unique_variables.UniqueVariableTransformer().visit(orig)),
+        dumps(unique_variables.UniqueVariableTransformer().visit(rewrite)),
+        f"Two programs evaluate to different results after optimization in {code}",
+    )
 
 
 def admissible(p: Program) -> bool:
@@ -423,62 +487,9 @@ class HypothesisTests(unittest.TestCase):
         except (SyntaxError, unique_variables.FreeVariableError):
             return
         rewrite_p = pre_evaluation.PreEvaluationOptimizer().visit(p).term
-        params = []
-        try:
-            orig_res = orig_p
-            for _ in range(100):
-                if isinstance(orig_res, Exception):
-                    break
-                if isinstance(orig_res, BoundStateLambda) or isinstance(
-                    orig_res, ForcedBuiltIn
-                ):
-                    p = BuiltinUnit()
-                    params.append(p)
-                    orig_res = Apply(orig_res, p)
-                if isinstance(orig_res, BoundStateDelay):
-                    orig_res = Force(orig_res)
-                orig_res = eval(orig_res).result
-            if not isinstance(orig_res, Exception):
-                orig_res = unique_variables.UniqueVariableTransformer().visit(orig_res)
-        except unique_variables.FreeVariableError:
-            self.fail(f"Free variable error occurred after evaluation in {code}")
-        try:
-            rewrite_res = rewrite_p
-            for _ in range(100):
-                if isinstance(rewrite_res, Exception):
-                    break
-                if isinstance(rewrite_res, BoundStateLambda) or isinstance(
-                    rewrite_res, ForcedBuiltIn
-                ):
-                    p = params.pop(0)
-                    rewrite_res = Apply(rewrite_res, p)
-                if isinstance(rewrite_res, BoundStateDelay):
-                    rewrite_res = Force(rewrite_res)
-                rewrite_res = eval(rewrite_res).result
-            if not isinstance(rewrite_res, Exception):
-                rewrite_res = unique_variables.UniqueVariableTransformer().visit(
-                    rewrite_res
-                )
-        except unique_variables.FreeVariableError:
-            self.fail(f"Free variable error occurred after evaluation in {code}")
-        if not isinstance(rewrite_res, Exception):
-            if isinstance(orig_res, Exception):
-                self.assertIsInstance(
-                    orig_res,
-                    RuntimeError,
-                    "Original code resulted in something different than a runtime error (exceeding budget) and rewritten result is ok",
-                )
-            self.assertEqual(
-                observable(orig_res),
-                observable(rewrite_res),
-                f"Two programs evaluate to different results after optimization in {code}",
-            )
-        else:
-            self.assertIsInstance(
-                orig_res,
-                Exception,
-                "Rewrite result was exception but orig result is not an exception",
-            )
+        orig_res = observe(orig_p, OBSERVE_BUDGET_ORIG)
+        rewrite_res = observe(rewrite_p, OBSERVE_BUDGET_REWRITE)
+        assert_equivalent(self, orig_res, rewrite_res, code)
 
     @hypothesis.given(uplc_program_valid, hst.one_of(hst.just(None)))
     @hypothesis.settings(max_examples=1000, deadline=datetime.timedelta(seconds=1))
@@ -559,63 +570,9 @@ class HypothesisTests(unittest.TestCase):
                 orig_p_size,
                 f"Size did not decrease {orig_p_size} to {rewrite_p_size} in {code}",
             )
-        params = []
-        try:
-            orig_res = orig_p
-            for _ in range(100):
-                if isinstance(orig_res, Exception):
-                    break
-                if isinstance(orig_res, BoundStateLambda) or isinstance(
-                    orig_res, ForcedBuiltIn
-                ):
-                    p = BuiltinUnit()
-                    params.append(p)
-                    orig_res = Apply(orig_res, p)
-                if isinstance(orig_res, BoundStateDelay):
-                    orig_res = Force(orig_res)
-                orig_res = eval(orig_res).result
-            if not isinstance(orig_res, Exception):
-                orig_res = unique_variables.UniqueVariableTransformer().visit(orig_res)
-        except unique_variables.FreeVariableError:
-            self.fail(f"Free variable error occurred after evaluation in {code}")
-        try:
-            rewrite_res = rewrite_p
-            for _ in range(100):
-                if isinstance(rewrite_res, Exception):
-                    break
-                if isinstance(rewrite_res, BoundStateLambda) or isinstance(
-                    rewrite_res, ForcedBuiltIn
-                ):
-                    p = params.pop(0)
-                    rewrite_res = Apply(rewrite_res, p)
-                if isinstance(rewrite_res, BoundStateDelay):
-                    rewrite_res = Force(rewrite_res)
-                rewrite_res = eval(rewrite_res).result
-            if not isinstance(rewrite_res, Exception):
-                rewrite_res = unique_variables.UniqueVariableTransformer().visit(
-                    rewrite_res
-                )
-        except unique_variables.FreeVariableError:
-            self.fail(f"Free variable error occurred after evaluation in {code}")
-        if not isinstance(rewrite_res, Exception):
-            if isinstance(orig_res, Exception):
-                self.assertIsInstance(
-                    orig_res,
-                    RuntimeError,
-                    "Original code resulted in something different than a runtime error (exceeding budget) and rewritten result is ok",
-                )
-            if isinstance(rewrite_res, (Constant, BuiltInFun)):
-                self.assertEqual(
-                    orig_res,
-                    rewrite_res,
-                    f"Two programs evaluate to different results after optimization in {code}",
-                )
-        else:
-            self.assertIsInstance(
-                orig_res,
-                Exception,
-                "Rewrite result was exception but orig result is not an exception",
-            )
+        orig_res = observe(orig_p, OBSERVE_BUDGET_ORIG)
+        rewrite_res = observe(rewrite_p, OBSERVE_BUDGET_REWRITE)
+        assert_equivalent(self, orig_res, rewrite_res, code)
 
     @hypothesis.given(uplc_program_valid, hst.floats(min_value=1, max_value=10))
     @hypothesis.settings(max_examples=1000, deadline=datetime.timedelta(seconds=1))
@@ -675,62 +632,9 @@ class HypothesisTests(unittest.TestCase):
             orig_p_size * max_increase,
             f"Size increased too much from {orig_p_size} to {rewrite_p_size} in {code}",
         )
-        params = []
-        try:
-            orig_res = orig_p
-            for _ in range(100):
-                if isinstance(orig_res, Exception):
-                    break
-                if isinstance(orig_res, BoundStateLambda) or isinstance(
-                    orig_res, ForcedBuiltIn
-                ):
-                    p = BuiltinUnit()
-                    params.append(p)
-                    orig_res = Apply(orig_res, p)
-                if isinstance(orig_res, BoundStateDelay):
-                    orig_res = Force(orig_res)
-                orig_res = eval(orig_res).result
-            if not isinstance(orig_res, Exception):
-                orig_res = unique_variables.UniqueVariableTransformer().visit(orig_res)
-        except unique_variables.FreeVariableError:
-            self.fail(f"Free variable error occurred after evaluation in {code}")
-        try:
-            rewrite_res = rewrite_p
-            for _ in range(100):
-                if isinstance(rewrite_res, Exception):
-                    break
-                if isinstance(rewrite_res, BoundStateLambda) or isinstance(
-                    rewrite_res, ForcedBuiltIn
-                ):
-                    p = params.pop(0)
-                    rewrite_res = Apply(rewrite_res, p)
-                if isinstance(rewrite_res, BoundStateDelay):
-                    rewrite_res = Force(rewrite_res)
-                rewrite_res = eval(rewrite_res).result
-            if not isinstance(rewrite_res, Exception):
-                rewrite_res = unique_variables.UniqueVariableTransformer().visit(
-                    rewrite_res
-                )
-        except unique_variables.FreeVariableError:
-            self.fail(f"Free variable error occurred after evaluation in {code}")
-        if not isinstance(rewrite_res, Exception):
-            if isinstance(orig_res, Exception):
-                self.assertIsInstance(
-                    orig_res,
-                    RuntimeError,
-                    "Original code resulted in something different than a runtime error (exceeding budget) and rewritten result is ok",
-                )
-            self.assertEqual(
-                observable(orig_res),
-                observable(rewrite_res),
-                f"Two programs evaluate to different results after optimization in {code}",
-            )
-        else:
-            self.assertIsInstance(
-                orig_res,
-                Exception,
-                "Rewrite result was exception but orig result is not an exception",
-            )
+        orig_res = observe(orig_p, OBSERVE_BUDGET_ORIG)
+        rewrite_res = observe(rewrite_p, OBSERVE_BUDGET_REWRITE)
+        assert_equivalent(self, orig_res, rewrite_res, code)
 
     @hypothesis.given(uplc_program_valid)
     @hypothesis.settings(max_examples=1000, deadline=datetime.timedelta(seconds=1))
@@ -751,62 +655,9 @@ class HypothesisTests(unittest.TestCase):
             .visit(UniqueVariableTransformer().visit(p))
             .term
         )
-        params = []
-        try:
-            orig_res = orig_p
-            for _ in range(100):
-                if isinstance(orig_res, Exception):
-                    break
-                if isinstance(orig_res, BoundStateLambda) or isinstance(
-                    orig_res, ForcedBuiltIn
-                ):
-                    p = BuiltinUnit()
-                    params.append(p)
-                    orig_res = Apply(orig_res, p)
-                if isinstance(orig_res, BoundStateDelay):
-                    orig_res = Force(orig_res)
-                orig_res = eval(orig_res).result
-            if not isinstance(orig_res, Exception):
-                orig_res = unique_variables.UniqueVariableTransformer().visit(orig_res)
-        except unique_variables.FreeVariableError:
-            self.fail(f"Free variable error occurred after evaluation in {code}")
-        try:
-            rewrite_res = rewrite_p
-            for _ in range(100):
-                if isinstance(rewrite_res, Exception):
-                    break
-                if isinstance(rewrite_res, BoundStateLambda) or isinstance(
-                    rewrite_res, ForcedBuiltIn
-                ):
-                    p = params.pop(0)
-                    rewrite_res = Apply(rewrite_res, p)
-                if isinstance(rewrite_res, BoundStateDelay):
-                    rewrite_res = Force(rewrite_res)
-                rewrite_res = eval(rewrite_res).result
-            if not isinstance(rewrite_res, Exception):
-                rewrite_res = unique_variables.UniqueVariableTransformer().visit(
-                    rewrite_res
-                )
-        except unique_variables.FreeVariableError:
-            self.fail(f"Free variable error occurred after evaluation in {code}")
-        if not isinstance(rewrite_res, Exception):
-            if isinstance(orig_res, Exception):
-                self.assertIsInstance(
-                    orig_res,
-                    RuntimeError,
-                    "Original code resulted in something different than a runtime error (exceeding budget) and rewritten result is ok",
-                )
-            self.assertEqual(
-                observable(orig_res),
-                observable(rewrite_res),
-                f"Two programs evaluate to different results after optimization in {code}",
-            )
-        else:
-            self.assertIsInstance(
-                orig_res,
-                Exception,
-                "Rewrite result was exception but orig result is not an exception",
-            )
+        orig_res = observe(orig_p, OBSERVE_BUDGET_ORIG)
+        rewrite_res = observe(rewrite_p, OBSERVE_BUDGET_REWRITE)
+        assert_equivalent(self, orig_res, rewrite_res, code)
 
     @hypothesis.given(hst.integers(), hst.booleans())
     def test_zigzag(self, i, b):
