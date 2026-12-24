@@ -104,7 +104,7 @@ class AcceptanceTests(unittest.TestCase):
             output_dumps, res_dumps, f"Program evaluated to wrong output ({dirpath})"
         )
         try:
-            cost_file = next(f for f in files if f.endswith("uplc.budget.expected"))
+            cost_file = next(f for f in files if f.endswith("budget.expected"))
         except StopIteration:
             return
         with open(Path(dirpath).joinpath(cost_file)) as f:

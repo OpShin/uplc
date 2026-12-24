@@ -1,5 +1,0 @@
-{
-  "result": "(lam x (con integer 23))",
-  "cpu": 23100,
-  "mem": 200
-}
