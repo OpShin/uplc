@@ -68,6 +68,7 @@ TYPE_ARITIES = {
     "bls12_381_G1_element": 0,
     "bls12_381_G2_element": 0,
     "bls12_381_mlresult": 0,
+    "value": 0,
 }
 
 ASCII_ESCAPES = {
@@ -464,6 +465,8 @@ class Parser:
             return ast.BuiltinBLS12381G2Element(
                 self.con_bls(ast.pyblst().BlstP2Element, name)
             )
+        if name == "value":
+            return self.con_value()
         self.fail(f"Constants of type {name} are not supported")
 
     def sample_value(self, typ: Type) -> ast.Constant:
@@ -482,6 +485,7 @@ class Parser:
             "unit": lambda: ast.BuiltinUnit(),
             "bool": lambda: ast.BuiltinBool(False),
             "data": lambda: ast.PlutusData(),
+            "value": lambda: ast.BuiltinValue(),
             "bls12_381_G1_element": lambda: ast.BuiltinBLS12381G1Element(
                 ast.BlstP1Element()
             ),
@@ -562,6 +566,29 @@ class Parser:
         v = self.con_data()
         self.symbol(")")
         return k, v
+
+    def con_value(self) -> ast.BuiltinValue:
+        """
+        Parses [(#currency, [(#token, quantity), ...]), ...]; the value must be in canonical
+        form (see ast.build_value), as in the reference implementation
+        """
+        start = self.pos
+
+        def pair(parse_snd):
+            self.symbol("(")
+            key = self.con_bytestring()
+            self.symbol(",")
+            snd = parse_snd()
+            self.symbol(")")
+            return key, snd
+
+        entries = self.con_list(
+            lambda: pair(lambda: self.con_list(lambda: pair(self.con_integer)))
+        )
+        try:
+            return ast.build_value(entries, "Invalid literal value")
+        except ValueError as e:
+            self.fail(str(e), start)
 
     def con_bls(self, cls, name):
         start = self.pos

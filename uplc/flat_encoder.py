@@ -236,6 +236,9 @@ class FlatEncodingVisitor(NodeVisitor):
     def visit_BuiltinPair(self, n: BuiltinPair):
         self.visit_Constant(n)
 
+    def visit_BuiltinValue(self, n: BuiltinValue):
+        self.visit_Constant(n)
+
     def visit_BuiltinList(self, n: BuiltinList):
         self.visit_Constant(n)
 
@@ -283,6 +286,18 @@ class ConstantValueFlatEncodingVisitor(NodeVisitor):
     def visit_BuiltinPair(self, n: BuiltinPair):
         self.visit(n.l_value)
         self.visit(n.r_value)
+
+    def visit_BuiltinValue(self, n: BuiltinValue):
+        # list of (currency, list of (token, quantity))
+        for c, inner in n.value:
+            self.bit_writer.write("1")
+            self.bit_writer.write_bytes(c)
+            for t, q in inner:
+                self.bit_writer.write("1")
+                self.bit_writer.write_bytes(t)
+                self.bit_writer.write_int(q, signed=True)
+            self.bit_writer.write("0")
+        self.bit_writer.write("0")
 
     def visit_BuiltinList(self, n: BuiltinList):
         for v in n.values:
@@ -345,6 +360,9 @@ class ConstantTypeFlatEncodingVisitor(NodeVisitor):
         self.visit(n.l_value)
         self.bit_writer.write("1")
         self.visit(n.r_value)
+
+    def visit_BuiltinValue(self, n: BuiltinValue):
+        self.bit_writer.write_nibble(13)
 
     def visit_BuiltinList(self, n: BuiltinList):
         self.bit_writer.write_nibble(7)

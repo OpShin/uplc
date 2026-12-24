@@ -188,6 +188,17 @@ class UplcDeserializer:
 
         return data_from_cbor(byts)
 
+    def read_value(self) -> BuiltinValue:
+        entries = self.read_list(
+            lambda: (
+                self.read_bytes(),
+                self.read_list(
+                    lambda: (self.read_bytes(), self.read_integer(signed=True))
+                ),
+            )
+        )
+        return build_value(entries, "Value Flat decoder")
+
     def read_variable(self) -> Variable:
         index = self.read_integer(signed=False)
 
@@ -250,6 +261,8 @@ class UplcDeserializer:
                     )
         elif typ == 8:
             return PlutusInteger(0)
+        elif typ == 13:
+            return BuiltinValue()
         else:
             raise ValueError(f"unhandled constant type {typ}")
 
@@ -291,6 +304,8 @@ class UplcDeserializer:
                     raise ValueError(f"unhandled container type {container_type}")
         elif typ == 8:
             return lambda: self.read_data()
+        elif typ == 13:
+            return lambda: self.read_value()
         else:
             raise ValueError(f"unhandled constant type {typ}")
 

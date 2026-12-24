@@ -2143,3 +2143,102 @@ class MiscTest(unittest.TestCase):
     def test_case_on_array_fails(self):
         program = parse("(program 1.1.0 (case (con (array integer) [1]) (lam x x)))")
         self.assertIsInstance(eval(program).result, Exception)
+
+    def test_value_flat_encoding(self):
+        p = parse("(program 1.1.0 (con value [(#aa, [(#bb, 5)])]))")
+        # hand-derived: version, const tag, type [13], cons, filler+bytes aa,
+        # cons, filler+bytes bb, zigzag(5), nil, nil, padding
+        self.assertEqual(
+            flatten(p).hex(),
+            "4e" + "010100" + "4ea1" + "01aa00" + "81" + "01bb00" + "0a01",
+        )
+
+    @parameterized.expand(
+        [
+            "(con value [])",
+            "(con value [(#, [(#, 1)])])",
+            "(con value [(#, [(#, -170141183460469231731687303715884105728), (#00, 170141183460469231731687303715884105727)]), (#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, [(#bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb, 3)])])",
+            "(con (list value) [[], [(#aa, [(#bb, -5)])]])",
+            "(con (pair value integer) ([(#aa, [(#bb, -5)])], 1))",
+        ]
+    )
+    def test_value_flat_roundtrip(self, term):
+        p = parse(f"(program 1.1.0 {term})")
+        self.assertEqual(p, unflatten(flatten(p)))
+        self.assertEqual(dumps(p), dumps(parse(dumps(p))))
+
+    @parameterized.expand(
+        [
+            ("unordered currencies", ((b"\x02", ((b"", 1),)), (b"\x01", ((b"", 1),)))),
+            ("duplicate currencies", ((b"\x01", ((b"", 1),)), (b"\x01", ((b"a", 1),)))),
+            ("unordered tokens", ((b"", ((b"\x02", 1), (b"\x01", 1))),)),
+            ("duplicate tokens", ((b"", ((b"\x01", 1), (b"\x01", 2))),)),
+            ("empty tokens", ((b"", ()),)),
+            ("zero quantity", ((b"", ((b"", 0),)),)),
+            ("overflow", ((b"", ((b"", 2**127),)),)),
+            ("underflow", ((b"", ((b"", -(2**127) - 1),)),)),
+            ("currency too long", ((b"a" * 33, ((b"", 1),)),)),
+            ("token too long", ((b"", ((b"a" * 33, 1),)),)),
+        ]
+    )
+    def test_value_flat_decode_invalid(self, _, raw):
+        # BuiltinValue's constructor does not validate, so we can encode invalid values
+        p = Program((1, 1, 0), BuiltinValue(raw))
+        encoded = flatten(p)
+        with self.assertRaises(ValueError):
+            unflatten(encoded)
+
+    @parameterized.expand(
+        [
+            ("insertCoin", 94, 4),
+            ("lookupCoin", 95, 3),
+            ("unionValue", 96, 2),
+            ("valueContains", 97, 2),
+            ("valueData", 98, 1),
+            ("unValueData", 99, 1),
+            ("scaleValue", 100, 2),
+            ("policies", 102, 1),
+            ("assetCount", 103, 1),
+            ("keepPolicies", 104, 2),
+            ("dropPolicies", 105, 2),
+        ]
+    )
+    def test_value_builtin_tags(self, name, tag, arity):
+        p = parse(f"(program 1.1.0 (builtin {name}))")
+        self.assertEqual(p.term.builtin.value, tag)
+        self.assertEqual(BuiltInFunForceMap[p.term.builtin], 0)
+        self.assertEqual(BuiltInFunEvalMap[p.term.builtin].__code__.co_argcount, arity)
+        self.assertEqual(p, unflatten(flatten(p)))
+        self.assertEqual(dumps(p.term), f"(builtin {name})")
+
+    @parameterized.expand(
+        [
+            ("[]", 0, 0, 1, 0),
+            ("[(#, [(#, 1)])]", 1, 1, 1, 2),
+            ("[(#, [(#, 1), (#01, 1), (#02, -1)]), (#01, [(#, 1)])]", 4, 2, 2, 4),
+            (
+                "[(#, [(#, 1)]), (#01, [(#, 1)]), (#02, [(#, 1)]), (#03, [(#, 1), (#01, 1), (#02, 1), (#03, 1)])]",
+                7,
+                4,
+                3,
+                6,
+            ),
+        ]
+    )
+    def test_value_size_measures(self, v, total, outer, outer_depth, max_depth):
+        val = parse(f"(program 1.1.0 (con value {v}))").term
+        self.assertEqual(val.ex_mem(), total)
+        self.assertEqual(val.outer_size(), outer)
+        self.assertEqual(val.outer_depth(), outer_depth)
+        self.assertEqual(val.max_depth(), max_depth)
+
+    def test_data_node_count(self):
+        d = parse(
+            "(program 1.1.0 (con data (Map [(B #aa, Map [(B #bb, I 1), (B #cc, I 2)])])))"
+        ).term
+        self.assertEqual(data_node_count(d), 7)
+        self.assertEqual(BuiltInFunArgSizeMap[BuiltInFun.UnValueData]([d]), [7])
+
+    def test_value_case_fails(self):
+        program = parse("(program 1.1.0 (case (con value []) (con integer 0)))")
+        self.assertIsInstance(eval(program).result, RuntimeError)
