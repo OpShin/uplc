@@ -186,7 +186,8 @@ class UplcDeserializer:
     def read_data(self) -> PlutusData:
         byts = self.read_bytes()
 
-        return data_from_cbor(byts)
+        # data in scripts is decoded like the reference implementation
+        return data_from_cbor(byts, strict=True)
 
     def read_value(self) -> BuiltinValue:
         entries = self.read_list(

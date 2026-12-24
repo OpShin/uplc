@@ -76,11 +76,38 @@ class PlutusDataTest(unittest.TestCase):
             self.assertEqual(data_from_cbor(plutus_cbor_dumps(d)), d)
 
     def test_cbor_decoding_limits(self):
-        # decodeData rejects bytestring chunks over 64 bytes and trailing bytes
+        long_chunk = bytes.fromhex("5841") + bytes(65)
+        # strict (as decodeData, used for data in scripts): no chunks over 64 bytes, no booleans
         with self.assertRaises(ValueError):
-            data_from_cbor(bytes.fromhex("5841") + bytes(65))
+            data_from_cbor(long_chunk, strict=True)
         with self.assertRaises(ValueError):
-            data_from_cbor(bytes.fromhex("01ff"))
+            data_from_cbor(bytes.fromhex("f4"), strict=True)
+        # lenient (default)
+        self.assertEqual(data_from_cbor(long_chunk), PlutusByteString(bytes(65)))
+        self.assertEqual(data_from_cbor(bytes.fromhex("f4")), I(0))
+        self.assertEqual(data_from_cbor(bytes.fromhex("f5")), I(1))
+        # trailing bytes are always rejected
+        for strict in (False, True):
+            with self.assertRaises(ValueError):
+                data_from_cbor(bytes.fromhex("01ff"), strict=strict)
+
+    def test_flat_data_constant_decoded_strictly(self):
+        from uplc.tools import flatten, unflatten
+
+        import cbor2
+
+        flat = cbor2.loads(flatten(parse("(program 1.0.0 (con data (B #00)))")))
+        # the data constant is the flat bytestring chunk 02 4100 (cbor of B #00), terminated by 00
+        self.assertEqual(flat.count(bytes.fromhex("02410000")), 1, flat.hex())
+        long_cbor = bytes.fromhex("5841") + bytes(65)
+        patched = flat.replace(
+            bytes.fromhex("02410000"), bytes([len(long_cbor)]) + long_cbor + b"\x00"
+        )
+        # well-formed apart from the 64 byte limit, which upstream enforces when decoding scripts
+        self.assertEqual(data_from_cbor(long_cbor), PlutusByteString(bytes(65)))
+        with self.assertRaises(ValueError):
+            unflatten(cbor2.dumps(patched))
+        self.assertEqual(unflatten(cbor2.dumps(flat)).term, PlutusByteString(b"\x00"))
 
     def test_data_builtins_reject_non_data_lists(self):
         # the argument types are [(Data, Data)] / [Data], other element types fail when unlifting

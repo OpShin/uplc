@@ -1017,13 +1017,16 @@ def data_from_cbortag(cbor) -> PlutusData:
 
 class _DataCborDecoder:
     """
-    Decodes CBOR encoded Data like decodeData in PlutusCore/Data.hs
-    (keeps duplicate map keys, enforces the 64 byte limit on bytestring chunks)
+    Decodes CBOR encoded Data, keeping duplicate map keys.
+    In strict mode exactly like decodeData in PlutusCore/Data.hs (64 byte limit on bytestring
+    chunks, only Data types). Otherwise longer bytestring chunks and booleans (as integers 0/1)
+    are accepted, which is convenient for data produced by other tools.
     """
 
-    def __init__(self, b: bytes):
+    def __init__(self, b: bytes, strict: bool):
         self.b = b
         self.pos = 0
+        self.strict = strict
 
     def byte(self) -> int:
         if self.pos >= len(self.b):
@@ -1057,7 +1060,7 @@ class _DataCborDecoder:
 
     def chunk(self, n: int) -> bytes:
         """The payload of a definite length bytestring whose head (length n) was read"""
-        if n > 64:
+        if self.strict and n > 64:
             raise ValueError("ByteString exceeds 64 bytes")
         if self.pos + n > len(self.b):
             raise ValueError("Unexpected end of CBOR input")
@@ -1125,6 +1128,9 @@ class _DataCborDecoder:
             if 1280 <= n < 1401:
                 return PlutusConstr(n - 1280 + 7, self.list_of_data())
             raise ValueError(f"Unrecognized tag {n}")
+        if major == 7 and n in (20, 21) and not self.strict:
+            # CBOR false / true
+            return PlutusInteger(n - 20)
         raise ValueError(f"Unrecognized CBOR major type {major}")
 
     def list_of_data(self):
@@ -1134,8 +1140,13 @@ class _DataCborDecoder:
         return frozenlist(self.sequence(n, self.data))
 
 
-def data_from_cbor(cbor: bytes) -> PlutusData:
-    decoder = _DataCborDecoder(cbor)
+def data_from_cbor(cbor: bytes, strict: bool = False) -> PlutusData:
+    """
+    Decodes CBOR encoded Data.
+    :param strict: decode exactly like the reference implementation (used for data in scripts),
+        otherwise also accept bytestring chunks longer than 64 bytes and booleans (as 0/1)
+    """
+    decoder = _DataCborDecoder(cbor, strict)
     res = decoder.data()
     if decoder.pos != len(cbor):
         raise ValueError("Trailing bytes after CBOR encoded data")
