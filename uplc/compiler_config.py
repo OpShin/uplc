@@ -11,6 +11,7 @@ class CompilationConfig:
     fold_apply_lambda_increase: Optional[Union[int, float]] = None
     deduplicate: Optional[bool] = None
     inline_variables: Optional[bool] = None
+    case_builtins: Optional[bool] = None
 
     def update(
         self, other: Optional["CompilationConfig"] = None, **kwargs
@@ -27,7 +28,7 @@ class CompilationConfig:
 
 # The default configuration for the compiler
 OPT_O0_CONFIG = CompilationConfig()
-OPT_O1_CONFIG = OPT_O0_CONFIG.update(remove_force_delay=True)
+OPT_O1_CONFIG = OPT_O0_CONFIG.update(remove_force_delay=True, case_builtins=True)
 OPT_O2_CONFIG = OPT_O1_CONFIG.update(
     unique_variable_names=True,
     constant_folding=True,
@@ -65,6 +66,9 @@ ARGPARSE_ARGS = {
     "deduplicate": {
         "__alts__": ["--dedup"],
         "help": "Deduplicate identical subterms by introducing a let-binding. This reduces size but may increase runtime slightly.",
+    },
+    "case_builtins": {
+        "help": "Replaces branching via the ifThenElse and chooseList builtins with case on builtin values (if the protocol version supports it).",
     },
     "inline_variables": {
         "__alts__": ["--iv"],

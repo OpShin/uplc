@@ -11,7 +11,7 @@ from uplc import *
 from uplc.flat_decoder import unzigzag
 from uplc.flat_encoder import zigzag
 from uplc.optimizer import pre_evaluation, pre_apply_args, deduplicate
-from uplc.optimizer import inline_variables
+from uplc.optimizer import inline_variables, case_builtins
 from uplc.tools import unflatten
 from uplc.transformer import unique_variables, debrujin_variables, undebrujin_variables
 from uplc.ast import *
@@ -295,6 +295,68 @@ uplc_token_concat = hst.recursive(
 )
 
 uplc_program = hst.one_of(uplc_program_any, uplc_program_valid)
+
+
+def _builtin_branching(builtin, n_forces):
+    def build(scrutinee, a, b, delayed):
+        f = BuiltIn(builtin)
+        for _ in range(n_forces):
+            f = Force(f)
+        if delayed:
+            return Force(Apply(Apply(Apply(f, scrutinee), Delay(a)), Delay(b)))
+        return Apply(Apply(Apply(f, scrutinee), a), b)
+
+    return build
+
+
+uplc_branch_scrutinee = hst.one_of(
+    hst.builds(BuiltinBool, hst.booleans()),
+    hst.builds(
+        lambda n: BuiltinList([BuiltinInteger(i) for i in range(n)], BuiltinInteger(0)),
+        hst.integers(0, 2),
+    ),
+    uplc_expr,
+)
+# ifThenElse / chooseList applications (delayed or not) in random contexts
+uplc_builtin_branching = hst.recursive(
+    hst.one_of(
+        hst.builds(
+            _builtin_branching(BuiltInFun.IfThenElse, 1),
+            uplc_branch_scrutinee,
+            uplc_expr,
+            uplc_expr,
+            hst.booleans(),
+        ),
+        hst.builds(
+            _builtin_branching(BuiltInFun.ChooseList, 2),
+            uplc_branch_scrutinee,
+            uplc_expr,
+            uplc_expr,
+            hst.booleans(),
+        ),
+    ),
+    lambda inner: hst.one_of(
+        hst.builds(Lambda, uplc_name, inner),
+        hst.builds(Apply, inner, uplc_expr),
+        hst.builds(Apply, uplc_expr, inner),
+        hst.builds(Delay, inner),
+        hst.builds(
+            _builtin_branching(BuiltInFun.IfThenElse, 1),
+            uplc_branch_scrutinee,
+            inner,
+            inner,
+            hst.booleans(),
+        ),
+        hst.builds(
+            _builtin_branching(BuiltInFun.ChooseList, 2),
+            uplc_branch_scrutinee,
+            inner,
+            uplc_expr,
+            hst.booleans(),
+        ),
+    ),
+    max_leaves=4,
+)
 
 
 def has_correct_version(x: Program):
@@ -655,6 +717,24 @@ class HypothesisTests(unittest.TestCase):
             .visit(UniqueVariableTransformer().visit(p))
             .term
         )
+        orig_res = observe(orig_p, OBSERVE_BUDGET_ORIG)
+        rewrite_res = observe(rewrite_p, OBSERVE_BUDGET_REWRITE)
+        assert_equivalent(self, orig_res, rewrite_res, code)
+
+    @hypothesis.given(uplc_expr_all_bound(uplc_builtin_branching))
+    @hypothesis.settings(max_examples=1000, deadline=datetime.timedelta(seconds=1))
+    @hypothesis.example(
+        parse(
+            "(program 1.1.0 [(lam _case_head (force [(force (force (builtin chooseList))) (con (list integer) [1]) (delay (con integer 0)) (delay _case_head)])) (con integer 7)])"
+        ).term
+    )
+    def test_case_builtins_no_semantic_change(self, x):
+        p = Program((1, 1, 0), x)
+        code = dumps(p)
+        if not admissible(p):
+            return
+        orig_p = parse(code).term
+        rewrite_p = case_builtins.CaseBuiltinsOptimizer().visit(parse(code)).term
         orig_res = observe(orig_p, OBSERVE_BUDGET_ORIG)
         rewrite_res = observe(rewrite_p, OBSERVE_BUDGET_REWRITE)
         assert_equivalent(self, orig_res, rewrite_res, code)

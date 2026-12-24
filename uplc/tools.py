@@ -24,6 +24,7 @@ from .optimizer.inline_variables import InlineVariableOptimizer
 from .optimizer.pre_apply_args import ApplyLambdaTransformer
 from .optimizer.pre_evaluation import PreEvaluationOptimizer
 from .optimizer.remove_force_delay import ForceDelayRemover
+from .optimizer.case_builtins import CaseBuiltinsOptimizer
 from .parser import ParseError, parse_program
 from .machine import Machine
 from .ast import AST, UPLCDialect, Program, plutus_cbor_dumps, PlutusByteString, Apply
@@ -163,6 +164,11 @@ def compile(
                 else NoOp()
             ),
             ForceDelayRemover() if config.remove_force_delay else NoOp(),
+            (
+                CaseBuiltinsOptimizer(protocol_version=protocol_version)
+                if config.case_builtins
+                else NoOp()
+            ),
             (
                 ApplyLambdaTransformer(max_increase=config.fold_apply_lambda_increase)
                 if config.unique_variable_names
