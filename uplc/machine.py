@@ -178,8 +178,15 @@ class Machine:
     # Cost methods
 
     def spend_budget(self, budget: Budget):
-        self.remaining_budget -= budget
-        if self.remaining_budget.exhausted():
+        # costs are accumulated with saturating 64 bit arithmetic, as in the reference implementation
+        self.spent_budget = Budget(
+            cpu=min(self.spent_budget.cpu + budget.cpu, SAT_INT_MAX),
+            memory=min(self.spent_budget.memory + budget.memory, SAT_INT_MAX),
+        )
+        if (
+            self.spent_budget.cpu > self.budget.cpu
+            or self.spent_budget.memory > self.budget.memory
+        ):
             raise RuntimeError("Exhausted budget")
 
     def step_and_maybe_spend(self, term: AST):
@@ -234,7 +241,7 @@ class Machine:
                 Budget(0, 0),
             )
         self.case_mode = caser(self.protocol_version, tuple(program.version))
-        self.remaining_budget = copy.copy(self.budget)
+        self.spent_budget = Budget(0, 0)
         self.logs = []
         stack = [
             Compute(
@@ -267,7 +274,7 @@ class Machine:
         return ComputationResult(
             res,
             self.logs,
-            self.budget - self.remaining_budget,
+            self.spent_budget,
         )
 
     def compute(self, term: AST, context: Context, state: frozendict.frozendict):

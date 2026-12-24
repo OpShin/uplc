@@ -1418,6 +1418,9 @@ BuiltInFunEvalMap = {
 
 # For builtins whose costing does not use the plain ex_mem of the arguments:
 # maps the builtin to a function from the argument list to the sizes seen by the cost model
+SAT_INT_MAX = (1 << 63) - 1
+
+
 def _num_bytes_costed_as_num_words(arg: AST) -> int:
     # NumBytesCostedAsNumWords in ExMemoryUsage.hs
     return (abs(arg.value) - 1) // 8 + 1

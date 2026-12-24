@@ -25,9 +25,11 @@ acceptance_test_path = Path(__file__).parent.parent / "examples/acceptance_tests
 
 # The conformance tests are generated with the newest semantics
 # (newest protocol version and semantics variant, default cost model parameters)
+# and without a budget limit (costs saturate at the maximum 64 bit integer)
 CONFORMANCE_EVAL_KWARGS = dict(
     protocol_version=NEWEST_PROTOCOL_VERSION,
     plutus_version=PlutusVersion.PlutusV3,
+    budget=Budget(2**63 - 1, 2**63 - 1),
 )
 
 
