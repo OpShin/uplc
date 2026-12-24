@@ -318,6 +318,21 @@ class BuiltinByteString(Constant):
         return BuiltinString(self.value.decode("utf8"))
 
 
+_HASKELL_ESCAPES = {
+    **{chr(i): f"\\^{chr(i + 64)}" for i in range(0x20)},
+    "\a": "\\a",
+    "\b": "\\b",
+    "\f": "\\f",
+    "\n": "\\n",
+    "\r": "\\r",
+    "\t": "\\t",
+    "\v": "\\v",
+    "\x7f": "\\DEL",
+    "\\": "\\\\",
+    '"': '\\"',
+}
+
+
 @dataclass(frozen=True)
 class BuiltinString(Constant):
     value: str
@@ -326,9 +341,9 @@ class BuiltinString(Constant):
         return "string"
 
     def valuestring(self, dialect=UPLCDialect.Plutus):
-        escaped = self.value.encode("unicode_escape").decode()
-        if '"' in escaped:
-            escaped = escaped.replace('"', '\\"')
+        # Haskell string literal syntax (as parsed by the reference implementation)
+        # non-ASCII characters are printed as is
+        escaped = "".join(_HASKELL_ESCAPES.get(c, c) for c in self.value)
         return f'"{escaped}"'
 
     def ex_mem(self) -> int:
