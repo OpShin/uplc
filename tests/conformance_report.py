@@ -16,6 +16,7 @@ from tabulate import tabulate
 from uplc import parse, dumps, UPLCDialect, eval
 from uplc.cost_model import Budget
 from uplc.transformer import unique_variables
+from uplc.transformer.discharge import discharge
 
 # older upstream test cases use "parse error"
 PARSE_ERRORS = ("parse error", "parse/decode error")
@@ -54,7 +55,7 @@ def check(dirpath):
         return "eval: succeeded but should fail"
     exp_term = parse(expected).term
     a = dumps(
-        unique_variables.UniqueVariableTransformer().visit(res.result),
+        unique_variables.UniqueVariableTransformer().visit(discharge(res.result)),
         dialect=UPLCDialect.LegacyAiken,
     )
     b = dumps(

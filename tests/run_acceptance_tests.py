@@ -7,6 +7,7 @@ from uplc import parse, dumps, UPLCDialect, eval
 from uplc.ast import AST
 from uplc.cost_model import Budget
 from uplc.transformer import unique_variables
+from uplc.transformer.discharge import discharge
 
 
 def acceptance_test_dirs(root):
@@ -46,6 +47,8 @@ def run_acceptance_test(dirpath, log=False):
         return
     comp_res = eval(input_parsed)
     res = comp_res.result
+    if not isinstance(res, Exception):
+        res = discharge(res)
     if log:
         print("----- Actual output -------")
         if isinstance(res, AST):

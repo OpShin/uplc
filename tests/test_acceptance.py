@@ -11,6 +11,7 @@ from uplc.cost_model import Budget
 from uplc.transformer.unique_variables import UniqueVariableTransformer
 from uplc.util import NodeTransformer
 from uplc.transformer import unique_variables
+from uplc.transformer.discharge import discharge
 from uplc.optimizer import (
     pre_evaluation,
     remove_force_delay,
@@ -85,6 +86,8 @@ class AcceptanceTests(unittest.TestCase):
             pass
         comp_res = eval(input_parsed)
         res = comp_res.result
+        if not isinstance(res, Exception):
+            res = discharge(res)
         if isinstance(res, Exception):
             self.assertEqual(
                 output, "evaluation failure", "Machine failed but should not fail."
