@@ -1,4 +1,3 @@
-from rply import LexerGenerator
 import regex as re
 
 TEXT_REGEX = re.compile(r'"(([^\n\r"]|(?<!\\)(\\\\)*\\")*(?<!\\)(\\\\)*)"')
@@ -34,6 +33,7 @@ def strip_comments(s: str):
     return s
 
 
+# token regexes of the former rply based lexer (still used to generate test inputs)
 TOKENS = {
     "PROGRAM": r"\bprogram\b",
     "LAMBDA": r"\blam\b",
@@ -67,17 +67,3 @@ TOKENS = {
     "HEX": r"#([\dabcdefABCDEF][\dabcdefABCDEF])*",
     "NAME_NON_SPECIAL": r"[\w_~'][\w\d_~'!#]*",
 }
-
-
-class Lexer:
-    def __init__(self):
-        self.lexer = LexerGenerator()
-
-    def _add_tokens(self):
-        for k, v in TOKENS.items():
-            self.lexer.add(k, v)
-        self.lexer.ignore(r"\s+")
-
-    def get_lexer(self):
-        self._add_tokens()
-        return self.lexer.build()

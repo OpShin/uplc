@@ -1,11 +1,24 @@
-import ast as python_ast
-import re
+"""
+Recursive descent parser for the textual UPLC syntax.
 
-from rply import ParserGenerator
-import rply
-from . import lexer, ast
+Mirrors the megaparsec parser of the reference implementation
+(plutus-core: PlutusCore.Parser.{ParserCommon,Type,Builtin}, UntypedPlutusCore.Parser).
+In particular, constants are parsed type-directed.
+
+Deviations (extensions for backwards compatibility with the legacy Aiken dialect
+and names produced by this library):
+- types `list<t>` and `pair<t1, t2>`, pair values `[a, b]` and data values given as
+  CBOR hex (`#d87980`)
+- names may contain unicode word characters, start with digits or `~'` and contain `!#~`
+- builtin function names are matched case-insensitively
+"""
+
+import dataclasses
+import re
+import typing
+
+from . import ast
 from .ast import (
-    PlutusData,
     PlutusConstr,
     PlutusByteString,
     PlutusInteger,
@@ -19,444 +32,539 @@ PLUTUS_V2 = (1, 0, 0)
 PLUTUS_V3 = (1, 1, 0)
 PLUTUS_VERSIONS = {PLUTUS_V2, PLUTUS_V3}
 
+MAX_CONSTR_TAG = 2**64 - 1
+
+# a name, optionally followed by a unique suffix (-N) as printed by the reference implementation
+NAME_RE = re.compile(r"[\w~'][\w~'!#]*(-\d+)?")
+QUOTED_NAME_RE = re.compile(r"`([!-_a-~]+)`(-\d+)?")
+BUILTIN_NAME_RE = re.compile(r"[A-Za-z0-9_']*")
+DECIMAL_RE = re.compile(r"\d+")
+HEX_RE = re.compile(r"(?:[0-9a-fA-F]{2})*")
+WHITESPACE_RE = re.compile(r"\s+")
+
+TERM_KEYWORDS = [
+    "builtin",
+    "lam",
+    "constr",  # must come before "con"
+    "con",
+    "delay",
+    "force",
+    "error",
+    "case",
+]
+
+# builtin type name -> number of type arguments
+TYPE_ARITIES = {
+    "integer": 0,
+    "bytestring": 0,
+    "string": 0,
+    "unit": 0,
+    "bool": 0,
+    "list": 1,
+    "pair": 2,
+    "data": 0,
+    "bls12_381_G1_element": 0,
+    "bls12_381_G2_element": 0,
+    "bls12_381_mlresult": 0,
+}
+
+ASCII_ESCAPES = {
+    "NUL": 0,
+    "SOH": 1,
+    "STX": 2,
+    "ETX": 3,
+    "EOT": 4,
+    "ENQ": 5,
+    "ACK": 6,
+    "BEL": 7,
+    "BS": 8,
+    "HT": 9,
+    "LF": 10,
+    "VT": 11,
+    "FF": 12,
+    "CR": 13,
+    "SO": 14,
+    "SI": 15,
+    "DLE": 16,
+    "DC1": 17,
+    "DC2": 18,
+    "DC3": 19,
+    "DC4": 20,
+    "NAK": 21,
+    "SYN": 22,
+    "ETB": 23,
+    "CAN": 24,
+    "EM": 25,
+    "SUB": 26,
+    "ESC": 27,
+    "FS": 28,
+    "GS": 29,
+    "RS": 30,
+    "US": 31,
+    "SP": 32,
+    "DEL": 127,
+}
+# longest match first (SOH before SO)
+ASCII_ESCAPE_NAMES = sorted(ASCII_ESCAPES, key=len, reverse=True)
+SINGLE_CHAR_ESCAPES = {
+    "a": "\a",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "v": "\v",
+    "\\": "\\",
+    '"': '"',
+    "'": "'",
+}
+NUMERIC_ESCAPES = {
+    "x": re.compile(r"[0-9a-fA-F]+"),
+    "o": re.compile(r"[0-7]+"),
+    "": re.compile(r"\d+"),
+}
+NUMERIC_BASES = {"x": 16, "o": 8, "": 10}
+
+
+def read_lit_char(s: str) -> typing.Optional[typing.Tuple[str, int]]:
+    """
+    Haskell's readLitChar (Text.Read.Lex.lexChar): reads a single, possibly escaped,
+    character from the start of s. Returns the character and the number of consumed
+    characters, or None if s does not start with a valid character literal.
+    """
+    if not s:
+        return None
+    if s[0] != "\\":
+        return s[0], 1
+    rest = s[1:]
+    if not rest:
+        return None
+    c, n = None, 0
+    if rest[0] in SINGLE_CHAR_ESCAPES:
+        c, n = SINGLE_CHAR_ESCAPES[rest[0]], 2
+    elif rest[0] == "^":
+        if len(rest) > 1 and "@" <= rest[1] <= "_":
+            c, n = chr(ord(rest[1]) - 64), 3
+    elif rest[0] in "xo" or rest[0].isdigit():
+        prefix = rest[0] if rest[0] in "xo" else ""
+        m = NUMERIC_ESCAPES[prefix].match(rest, len(prefix))
+        if m is not None:
+            code = int(m.group(), NUMERIC_BASES[prefix])
+            if code <= 0x10FFFF:
+                c, n = chr(code), 1 + m.end()
+    else:
+        for name in ASCII_ESCAPE_NAMES:
+            if rest.startswith(name):
+                c, n = chr(ASCII_ESCAPES[name]), 1 + len(name)
+                break
+    if c is None:
+        return None
+    # consume empty escapes "\&" following the character
+    while s.startswith("\\&", n):
+        n += 2
+    return c, n
+
+
+@dataclasses.dataclass
+class Type:
+    """A (possibly partially applied) builtin type"""
+
+    name: str
+    args: typing.List["Type"]
+
+
+class ParseError(Exception):
+    def __init__(self, message: str, pos: int):
+        super().__init__(message)
+        self.message = message
+        self.pos = pos
+
 
 class Parser:
-    def __init__(self):
-        self.pg = ParserGenerator(lexer.TOKENS.keys())
+    def __init__(self, s: str):
+        self.s = s
+        self.pos = 0
+        self.version = None
 
-        @self.pg.production(
-            "program : PAREN_OPEN PROGRAM version expression PAREN_CLOSE"
-        )
-        def program(p):
-            version = tuple(map(int, p[2].split(".")))
-            assert (
-                version in PLUTUS_VERSIONS
-            ), "Invalid plutus version (must be 1.0.0 or 1.1.0)"
-            return ast.Program(version, p[3])
+    # --- helpers
 
-        @self.pg.production("version : NUMBER DOT NUMBER DOT NUMBER")
-        def version(p):
-            return f"{int(p[0].value)}.{int(p[2].value)}.{int(p[4].value)}"
+    def fail(self, msg: str, pos: typing.Optional[int] = None):
+        raise ParseError(msg, self.pos if pos is None else pos)
 
-        @self.pg.production("name : NAME_NON_SPECIAL")
-        @self.pg.production("name : I")
-        @self.pg.production("name : B")
-        @self.pg.production("name : LIST")
-        @self.pg.production("name : MAP")
-        @self.pg.production("name : CONSTR")
-        @self.pg.production("name : BOOL")
-        @self.pg.production("name : PROGRAM")
-        @self.pg.production("name : LAMBDA")
-        @self.pg.production("name : FORCE")
-        @self.pg.production("name : DELAY")
-        @self.pg.production("name : BUILTIN")
-        @self.pg.production("name : CON")
-        @self.pg.production("name : ERROR")
-        @self.pg.production("name : CONSTRT")
-        @self.pg.production("name : CASE")
-        def name(p):
-            return p[0]
-
-        @self.pg.production(
-            "expression : PAREN_OPEN LAMBDA name expression PAREN_CLOSE"
-        )
-        def expression(p):
-            return ast.Lambda(p[2].value, p[3])
-
-        @self.pg.production("expression : name")
-        def expression(p):
-            return ast.Variable(p[0].value)
-
-        @self.pg.production("expression : PAREN_OPEN FORCE expression PAREN_CLOSE")
-        def force(p):
-            return ast.Force(p[2])
-
-        @self.pg.production("expression : PAREN_OPEN DELAY expression PAREN_CLOSE")
-        def delay(p):
-            return ast.Delay(p[2])
-
-        @self.pg.production("expression : PAREN_OPEN ERROR PAREN_CLOSE")
-        def error(p):
-            return ast.Error()
-
-        @self.pg.production("expression : PAREN_OPEN BUILTIN name PAREN_CLOSE")
-        def builtin(p):
-            bfn = p[2].value.lower()
-            correct_bfn = None
-            for e in ast.BuiltInFun:
-                if e.name.lower() == bfn:
-                    correct_bfn = e
-            if bfn == "verifysignature":
-                correct_bfn = ast.BuiltInFun.VerifyEd25519Signature
-            if correct_bfn is None:
-                raise SyntaxError(f"Unknown builtin function {bfn}")
-            return ast.BuiltIn(correct_bfn)
-
-        @self.pg.production(
-            "expression : BRACK_OPEN expression expression_list BRACK_CLOSE"
-        )
-        def expression(p):
-            res = p[1]
-            for e in p[2]:
-                res = ast.Apply(res, e)
-            return res
-
-        @self.pg.production("expression_list : expression")
-        def expression_list_head(p):
-            return [p[0]]
-
-        @self.pg.production("expression_list : expression expression_list")
-        def expression_list_cons(p):
-            return [p[0]] + p[1]
-
-        @self.pg.production("empty_expression_list : | expression_list")
-        def expression_list_head(p):
-            if not p:
-                return []
-            return p[0]
-
-        @self.pg.production(
-            "expression : PAREN_OPEN CONSTRT constantvalue empty_expression_list PAREN_CLOSE"
-        )
-        def constr_term(p):
-            assert isinstance(p[2], int), "First value in constr must be an integer"
-            return Constr(
-                p[2],
-                p[3],
-            )
-
-        @self.pg.production(
-            "expression : PAREN_OPEN CASE expression empty_expression_list PAREN_CLOSE"
-        )
-        def case_term(p):
-            return Case(
-                p[2],
-                p[3],
-            )
-
-        @self.pg.production("constanttype : name")
-        def constanttype(p):
-            name = p[0].value
-            if name == "integer":
-                return ast.BuiltinInteger(0)
-            if name == "bytestring":
-                return ast.BuiltinByteString(b"")
-            if name == "bls12_381_G1_element":
-                return ast.BuiltinBLS12381G1Element(ast.BlstP1Element())
-            if name == "bls12_381_G2_element":
-                return ast.BuiltinBLS12381G2Element(ast.BlstP2Element())
-            if name == "string":
-                return ast.BuiltinString("")
-            if name == "bool":
-                return ast.BuiltinBool(False)
-            if name == "unit":
-                return ast.BuiltinUnit()
-            if name == "data":
-                return ast.PlutusData()
-            raise SyntaxError(f"Unknown builtin type {name}")
-
-        @self.pg.production("constanttype : name CARET_OPEN constanttype CARET_CLOSE")
-        def constanttype(p):
-            # the Aiken dialect
-            name = p[0].value
-            if name == "list":
-                return ast.BuiltinList([], p[2])
-            raise SyntaxError(f"Unknown builtin type {name}")
-
-        @self.pg.production("constanttype : PAREN_OPEN name constanttype PAREN_CLOSE")
-        def constanttype(p):
-            # the Plutus dialect
-            name = p[1].value
-            if name == "list":
-                return ast.BuiltinList([], p[2])
-            raise SyntaxError(f"Unknown builtin type {name}")
-
-        @self.pg.production(
-            "constanttype : name CARET_OPEN constanttype COMMA constanttype CARET_CLOSE"
-        )
-        def constanttype(p):
-            # the Aiken dialect
-            name = p[0].value
-            if name == "pair":
-                return ast.BuiltinPair(p[2], p[4])
-            raise SyntaxError(f"Unknown builtin type {name}")
-
-        @self.pg.production(
-            "constanttype : PAREN_OPEN name constanttype constanttype PAREN_CLOSE"
-        )
-        def constanttype(p):
-            # the Plutus dialect
-            name = p[1].value
-            if name == "pair":
-                return ast.BuiltinPair(p[2], p[3])
-            raise SyntaxError(f"Unknown builtin type {name}")
-
-        @self.pg.production(
-            "expression : PAREN_OPEN CON constanttype constantvalue PAREN_CLOSE"
-        )
-        def constant(p):
-            typ = p[2]
-            val = p[3]
-            return wrap_builtin_type(typ, val)
-
-        @self.pg.production("constantvalue : builtinvalue")
-        def expression(p):
-            return p[0]
-
-        @self.pg.production("builtinvalue : HEX")
-        def expression(p):
-            return bytes.fromhex(p[0].value[1:])
-
-        @self.pg.production("builtinvalue : HEX_BLS_G1")
-        def expression(p):
-            return ast.BlstP1Element.uncompress(bytes.fromhex(p[0].value[2:]))
-
-        @self.pg.production("builtinvalue : HEX_BLS_G2")
-        def expression(p):
-            return ast.BlstP2Element.uncompress(bytes.fromhex(p[0].value[2:]))
-
-        @self.pg.production("builtinvalue : NUMBER")
-        def expression(p):
-            return int(p[0].value)
-
-        @self.pg.production("builtinvalue : TEXT")
-        def expression(p):
-            s = p[0].value
-            return python_ast.literal_eval(s)
-
-        @self.pg.production("builtinvalue : PAREN_OPEN PAREN_CLOSE")
-        def expression(p):
-            return None
-
-        @self.pg.production("builtinvalue : BOOL")
-        def expression(p):
-            assert p[0].value in ("True", "False"), f"Invalid boolean constant {p}"
-            return p[0].value == "True"
-
-        @self.pg.production(
-            "constantvaluelist : nestedconstantvalue COMMA constantvaluelist "
-        )
-        def expression(p):
-            return [p[0]] + p[2]
-
-        @self.pg.production(
-            "constantvaluelist : nestedconstantvalue constantvaluelist "
-        )
-        def expression(p):
-            return [p[0]] + p[1]
-
-        @self.pg.production("constantvaluelist : BRACK_CLOSE ")
-        def expression(p):
-            return []
-
-        @self.pg.production("builtinvalue : BRACK_OPEN constantvaluelist")
-        def expression(p):
-            # the Aiken dialect for pair and list values
-            # and the Plutus dialect for list values
-            return p[1]
-
-        @self.pg.production(
-            "builtinvalue : PAREN_OPEN nestedconstantvalue COMMA nestedconstantvalue PAREN_CLOSE"
-        )
-        def expression(p):
-            # and the Plutus dialect for pairs
-            return (p[1], p[3])
-
-        @self.pg.production("constantvalue : PAREN_OPEN plutusvalue PAREN_CLOSE")
-        def expression(p):
-            return p[1]
-
-        @self.pg.production("nestedconstantvalue : builtinvalue")
-        def expression(p):
-            return p[0]
-
-        @self.pg.production("nestedconstantvalue : plutusvalue")
-        def expression(p):
-            return p[0]
-
-        @self.pg.production("plutusvalue : B HEX")
-        def expression(p):
-            assert p[0].value == "B", f"Invalid plutus bytestring constant {p}"
-            return PlutusByteString(bytes.fromhex(p[1].value[1:]))
-
-        @self.pg.production("plutusvalue : I NUMBER")
-        def expression(p):
-            return PlutusInteger(int(p[1].value))
-
-        @self.pg.production("plutusvalue : CONSTR NUMBER BRACK_OPEN plutusvaluelist")
-        def expression(p):
-            return PlutusConstr(int(p[1].value), p[3])
-
-        @self.pg.production("plutusvalue : LIST BRACK_OPEN plutusvaluelist")
-        @self.pg.production("plutusvalue : MAP BRACK_OPEN plutusvaluelist")
-        def expression(p):
-            if p[0].value == "List":
-                return PlutusList(p[2])
-            elif p[0].value == "Map":
-                assert p[2] == [], f"Invalid plutus map constant"
-                return PlutusMap(dict())
-            raise ValueError(f"Invalid plutus constant {p[0]}")
-
-        @self.pg.production("plutusvaluelist : plutusvalue COMMA plutusvaluelist ")
-        def expression(p):
-            return [p[0]] + p[2]
-
-        @self.pg.production("plutusvaluelist : plutusvalue BRACK_CLOSE ")
-        def expression(p):
-            return [p[0]]
-
-        @self.pg.production("plutusvaluelist : BRACK_CLOSE ")
-        def expression(p):
-            return []
-
-        @self.pg.production(
-            "plutusvaluepair : PAREN_OPEN plutusvalue COMMA plutusvalue PAREN_CLOSE"
-        )
-        def expression(p):
-            return (p[1], p[3])
-
-        @self.pg.production(
-            "plutusvaluepairlist : plutusvaluepair COMMA plutusvaluepairlist "
-        )
-        def expression(p):
-            return [p[0]] + p[2]
-
-        @self.pg.production("plutusvaluepairlist : plutusvaluepair BRACK_CLOSE ")
-        def expression(p):
-            return [p[0]]
-
-        @self.pg.production("plutusvalue : MAP BRACK_OPEN plutusvaluepairlist")
-        def expression(p):
-            assert p[0].value == "Map", f"Invalid plutus map {p[0]} constant"
-            return PlutusMap(dict(p[2]))
-
-    def get_parser(self):
-        lrparser = self.pg.build()
-        lrparser_imp = LRParserImproved(lrparser.lr_table, lrparser.error_handler)
-        return lrparser_imp
-
-
-class LRParserImproved(rply.parser.LRParser):
-    def parse(self, tokenizer, state=None):
-        from rply.token import Token
-
-        lookahead = None
-        lookaheadstack = []
-        processing = None
-
-        statestack = [0]
-        symstack = [Token("$end", "$end")]
-
-        current_state = 0
-        try:
-            while True:
-                if self.lr_table.default_reductions[current_state]:
-                    t = self.lr_table.default_reductions[current_state]
-                    current_state = self._reduce_production(
-                        t, symstack, statestack, state
-                    )
-                    continue
-
-                if lookahead is None:
-                    if lookaheadstack:
-                        lookahead = lookaheadstack.pop()
-                    else:
-                        try:
-                            lookahead = next(tokenizer)
-                        except StopIteration:
-                            lookahead = None
-
-                    if lookahead is None:
-                        lookahead = Token(
-                            "$end",
-                            "$end",
-                            source_pos=rply.token.SourcePosition(
-                                idx=None, lineno=1, colno=1
-                            ),
-                        )
-                    processing = lookahead
-
-                ltype = lookahead.gettokentype()
-                if ltype in self.lr_table.lr_action[current_state]:
-                    t = self.lr_table.lr_action[current_state][ltype]
-                    if t > 0:
-                        statestack.append(t)
-                        current_state = t
-                        symstack.append(lookahead)
-                        processing = lookahead
-                        lookahead = None
-                        continue
-                    elif t < 0:
-                        current_state = self._reduce_production(
-                            t, symstack, statestack, state
-                        )
-                        continue
-                    else:
-                        n = symstack[-1]
-                        return n
-                else:
-                    # TODO: actual error handling here
-                    if self.error_handler is not None:
-                        if state is None:
-                            self.error_handler(lookahead)
-                        else:
-                            self.error_handler(state, lookahead)
-                        raise AssertionError("For now, error_handler must raise.")
-                    else:
-                        # erase trace
-                        raise rply.errors.ParsingError(
-                            None, lookahead.getsourcepos()
-                        ) from None
-        except Exception as e:
-            if isinstance(e, rply.errors.ParsingError) or isinstance(
-                e, rply.errors.LexingError
-            ):
-                raise e
+    def whitespace(self):
+        """Skips whitespace, line comments (--) and nested block comments ({- -})"""
+        while True:
+            m = WHITESPACE_RE.match(self.s, self.pos)
+            if m is not None:
+                self.pos = m.end()
+            elif self.s.startswith("--", self.pos):
+                end = self.s.find("\n", self.pos)
+                self.pos = len(self.s) if end == -1 else end
+            elif self.s.startswith("{-", self.pos):
+                self.block_comment()
             else:
-                # annotate error with position in code where it occurred
-                raise rply.errors.ParsingError(
-                    str(e), processing.getsourcepos()
-                ) from None
+                return
+
+    def block_comment(self):
+        start = self.pos
+        depth = 0
+        while True:
+            if self.s.startswith("{-", self.pos):
+                depth += 1
+                self.pos += 2
+            elif self.s.startswith("-}", self.pos):
+                depth -= 1
+                self.pos += 2
+                if depth == 0:
+                    return
+            elif self.pos >= len(self.s):
+                self.fail("Unterminated block comment", start)
+            else:
+                self.pos += 1
+
+    def peek(self, t: str) -> bool:
+        return self.s.startswith(t, self.pos)
+
+    def try_symbol(self, t: str) -> bool:
+        """Consumes t and trailing whitespace if the input starts with t"""
+        if not self.peek(t):
+            return False
+        self.pos += len(t)
+        self.whitespace()
+        return True
+
+    def char(self, t: str):
+        """Consumes t, does not consume trailing whitespace"""
+        if not self.peek(t):
+            self.fail(f"Expected '{t}'")
+        self.pos += len(t)
+
+    def symbol(self, t: str):
+        self.char(t)
+        self.whitespace()
+
+    def regex(self, r: re.Pattern, what: str) -> re.Match:
+        m = r.match(self.s, self.pos)
+        if m is None:
+            self.fail(f"Expected {what}")
+        self.pos = m.end()
+        return m
+
+    def decimal(self) -> int:
+        return int(self.regex(DECIMAL_RE, "decimal number").group())
+
+    # --- programs and terms
+
+    def program(self) -> ast.Program:
+        self.whitespace()
+        self.symbol("(")
+        self.symbol("program")
+        version = self.parse_version()
+        if version not in PLUTUS_VERSIONS:
+            self.fail(
+                f"Invalid plutus version {version} (must be one of {sorted(PLUTUS_VERSIONS)})"
+            )
+        self.version = version
+        term = self.term()
+        self.symbol(")")
+        if self.pos != len(self.s):
+            self.fail("Expected end of input")
+        return ast.Program(version, term)
+
+    def parse_version(self) -> typing.Tuple[int, int, int]:
+        major = self.decimal()
+        self.char(".")
+        minor = self.decimal()
+        self.char(".")
+        patch = self.decimal()
+        self.whitespace()
+        return major, minor, patch
+
+    def name(self) -> str:
+        """Parses a name. Does not consume trailing whitespace"""
+        m = QUOTED_NAME_RE.match(self.s, self.pos)
+        if m is not None:
+            self.pos = m.end()
+            return m.group(1) + (m.group(2) or "")
+        return self.regex(NAME_RE, "name").group()
+
+    def term(self) -> ast.AST:
+        self.whitespace()
+        if self.try_symbol("["):
+            f = self.term()
+            args = [self.term()]
+            while not self.peek("]"):
+                args.append(self.term())
+            self.symbol("]")
+            res = f
+            for a in args:
+                res = ast.Apply(res, a)
+            return res
+        if self.try_symbol("("):
+            for keyword in TERM_KEYWORDS:
+                if self.try_symbol(keyword):
+                    res = getattr(self, f"{keyword}_term")()
+                    self.symbol(")")
+                    return res
+            self.fail(f"Expected term keyword ({', '.join(TERM_KEYWORDS)})")
+        res = ast.Variable(self.name())
+        self.whitespace()
+        return res
+
+    def many_terms(self) -> typing.List[ast.AST]:
+        terms = []
+        while not self.peek(")"):
+            terms.append(self.term())
+        return terms
+
+    def builtin_term(self) -> ast.BuiltIn:
+        start = self.pos
+        bfn = self.regex(BUILTIN_NAME_RE, "builtin function name").group()
+        self.whitespace()
+        for e in ast.BuiltInFun:
+            if e.name.lower() == bfn.lower():
+                return ast.BuiltIn(e)
+        self.fail(f"Unknown builtin function {bfn}", start)
+
+    def lam_term(self) -> ast.Lambda:
+        name = self.name()
+        self.whitespace()
+        return ast.Lambda(name, self.term())
+
+    def require_version(self, keyword: str):
+        if self.version < PLUTUS_V3:
+            self.fail(f"'{keyword}' is not allowed before version 1.1.0")
+
+    def constr_term(self) -> Constr:
+        self.require_version("constr")
+        start = self.pos
+        tag = self.decimal()
+        if tag > MAX_CONSTR_TAG:
+            self.fail("constr tag too large: must be a legal Word64 value", start)
+        self.whitespace()
+        return Constr(tag, self.many_terms())
+
+    def case_term(self) -> Case:
+        self.require_version("case")
+        scrutinee = self.term()
+        return Case(scrutinee, self.many_terms())
+
+    def con_term(self) -> ast.Constant:
+        start = self.pos
+        typ = self.type()
+        if typ.name == "bls12_381_mlresult":
+            self.fail("Constants of type bls12_381_mlresult are not supported", start)
+        return self.constant_of(typ, expect_parens=True)
+
+    def delay_term(self) -> ast.Delay:
+        return ast.Delay(self.term())
+
+    def force_term(self) -> ast.Force:
+        return ast.Force(self.term())
+
+    def error_term(self) -> ast.Error:
+        return ast.Error()
+
+    # --- types
+
+    def type(self) -> Type:
+        """Parses a builtin type of kind *"""
+        start = self.pos
+        typ = self.type_application_part()
+        if len(typ.args) != TYPE_ARITIES[typ.name]:
+            self.fail(f"Expected a type of kind * but found {typ.name}", start)
+        return typ
+
+    def type_application_part(self) -> Type:
+        start = self.pos
+        if self.try_symbol("("):
+            f = self.type_application_part()
+            while not self.peek(")"):
+                arg = self.type()
+                if len(f.args) >= TYPE_ARITIES[f.name]:
+                    self.fail(f"Too many type arguments for {f.name}", start)
+                f = Type(f.name, f.args + [arg])
+            self.symbol(")")
+            return f
+        for name in TYPE_ARITIES:
+            if self.try_symbol(name):
+                if TYPE_ARITIES[name] > 0 and self.try_symbol("<"):
+                    # legacy Aiken dialect: list<t>, pair<t1, t2>
+                    args = [self.type()]
+                    while self.try_symbol(","):
+                        args.append(self.type())
+                    self.symbol(">")
+                    if len(args) != TYPE_ARITIES[name]:
+                        self.fail(f"Wrong number of type arguments for {name}", start)
+                    return Type(name, args)
+                return Type(name, [])
+        self.fail(f"Unknown builtin type")
+
+    # --- constants
+
+    def constant_of(self, typ: Type, expect_parens: bool) -> ast.Constant:
+        name = typ.name
+        if name == "integer":
+            return ast.BuiltinInteger(self.con_integer())
+        if name == "bytestring":
+            return ast.BuiltinByteString(self.con_bytestring())
+        if name == "string":
+            return ast.BuiltinString(self.con_string())
+        if name == "unit":
+            self.symbol("(")
+            self.symbol(")")
+            return ast.BuiltinUnit()
+        if name == "bool":
+            if self.try_symbol("True"):
+                return ast.BuiltinBool(True)
+            if self.try_symbol("False"):
+                return ast.BuiltinBool(False)
+            self.fail("Expected True or False")
+        if name == "list":
+            elem_typ = typ.args[0]
+            values = self.con_list(lambda: self.constant_of(elem_typ, False))
+            return ast.BuiltinList(values, self.sample_value(elem_typ))
+        if name == "pair":
+            if self.peek("["):
+                # legacy Aiken dialect
+                values = self.con_list(lambda: None, typ.args)
+                return ast.BuiltinPair(*values)
+            self.symbol("(")
+            left = self.constant_of(typ.args[0], False)
+            self.symbol(",")
+            right = self.constant_of(typ.args[1], False)
+            self.symbol(")")
+            return ast.BuiltinPair(left, right)
+        if name == "data":
+            if self.peek("#"):
+                # legacy Aiken dialect: CBOR encoded data
+                start = self.pos
+                cbor = self.con_bytestring()
+                try:
+                    return ast.data_from_cbor(cbor)
+                except Exception as e:
+                    self.fail(f"Invalid CBOR encoded data: {e}", start)
+            if expect_parens:
+                self.symbol("(")
+                res = self.con_data()
+                self.symbol(")")
+                return res
+            return self.con_data()
+        if name == "bls12_381_G1_element":
+            return ast.BuiltinBLS12381G1Element(
+                self.con_bls(ast.pyblst().BlstP1Element, name)
+            )
+        if name == "bls12_381_G2_element":
+            return ast.BuiltinBLS12381G2Element(
+                self.con_bls(ast.pyblst().BlstP2Element, name)
+            )
+        self.fail(f"Constants of type {name} are not supported")
+
+    def sample_value(self, typ: Type) -> ast.Constant:
+        """A representative value of the given type (needed for empty lists)"""
+        name = typ.name
+        if name == "list":
+            return ast.BuiltinList([], self.sample_value(typ.args[0]))
+        if name == "pair":
+            return ast.BuiltinPair(*map(self.sample_value, typ.args))
+        return {
+            "integer": lambda: ast.BuiltinInteger(0),
+            "bytestring": lambda: ast.BuiltinByteString(b""),
+            "string": lambda: ast.BuiltinString(""),
+            "unit": lambda: ast.BuiltinUnit(),
+            "bool": lambda: ast.BuiltinBool(False),
+            "data": lambda: ast.PlutusData(),
+            "bls12_381_G1_element": lambda: ast.BuiltinBLS12381G1Element(
+                ast.BlstP1Element()
+            ),
+            "bls12_381_G2_element": lambda: ast.BuiltinBLS12381G2Element(
+                ast.BlstP2Element()
+            ),
+        }[name]()
+
+    def con_list(self, parse_elem, elem_types=None) -> list:
+        """
+        Parses [e1, e2, ...]. If elem_types is given, parses exactly one element of each type
+        """
+        self.symbol("[")
+        values = []
+        if elem_types is not None:
+            for i, t in enumerate(elem_types):
+                if i > 0:
+                    self.symbol(",")
+                values.append(self.constant_of(t, False))
+        elif not self.peek("]"):
+            values.append(parse_elem())
+            while self.try_symbol(","):
+                values.append(parse_elem())
+        self.symbol("]")
+        return values
+
+    def con_integer(self) -> int:
+        sign = 1
+        if self.try_symbol("-"):
+            sign = -1
+        elif self.try_symbol("+"):
+            pass
+        res = sign * self.decimal()
+        self.whitespace()
+        return res
+
+    def con_bytestring(self) -> bytes:
+        self.char("#")
+        res = bytes.fromhex(self.regex(HEX_RE, "hex digits").group())
+        self.whitespace()
+        return res
+
+    def con_string(self) -> str:
+        self.char('"')
+        chars = []
+        while not self.peek('"'):
+            # megaparsec's charLiteral looks ahead at most 10 characters
+            res = read_lit_char(self.s[self.pos : self.pos + 10])
+            if res is None:
+                self.fail("Invalid character literal in string")
+            c, n = res
+            # Data.Text.pack replaces surrogate code points by U+FFFD
+            if 0xD800 <= ord(c) <= 0xDFFF:
+                c = "�"
+            chars.append(c)
+            self.pos += n
+        self.symbol('"')
+        return "".join(chars)
+
+    def con_data(self) -> ast.PlutusData:
+        if self.try_symbol("Constr"):
+            tag = self.con_integer()
+            return PlutusConstr(tag, self.con_list(self.con_data))
+        if self.try_symbol("Map"):
+            return PlutusMap(dict(self.con_list(self.con_data_pair)))
+        if self.try_symbol("List"):
+            return PlutusList(self.con_list(self.con_data))
+        if self.try_symbol("I"):
+            return PlutusInteger(self.con_integer())
+        if self.try_symbol("B"):
+            return PlutusByteString(self.con_bytestring())
+        self.fail("Expected data (Constr, Map, List, I or B)")
+
+    def con_data_pair(self):
+        self.symbol("(")
+        k = self.con_data()
+        self.symbol(",")
+        v = self.con_data()
+        self.symbol(")")
+        return k, v
+
+    def con_bls(self, cls, name):
+        start = self.pos
+        self.char("0x")
+        bs = bytes.fromhex(self.regex(HEX_RE, "hex digits").group())
+        self.whitespace()
+        try:
+            return cls.uncompress(bs)
+        except Exception as e:
+            self.fail(f"Failed to decode value of type {name}: {e}", start)
 
 
-def wrap_builtin_type(typ: ast.Constant, val):
-    """Hmmmmmmm wraps ...."""
-    if isinstance(typ, ast.PlutusData):
-        if isinstance(val, bytes):
-            return ast.data_from_cbor(val)
-        if isinstance(val, PlutusData):
-            return val
-        raise SyntaxError(f"Invalid plutus data constant {val}")
-    if isinstance(typ, ast.BuiltinList):
-        assert isinstance(val, list), f"Expected list but found {type(val)}"
-        return ast.BuiltinList(
-            [wrap_builtin_type(typ.sample_value, v) for v in val], typ.sample_value
-        )
-    if isinstance(typ, ast.BuiltinPair):
-        assert isinstance(val, tuple) or isinstance(
-            val, list
-        ), f"Expected tuple but found {type(val)}"
-        return ast.BuiltinPair(
-            wrap_builtin_type(typ.l_value, val[0]),
-            wrap_builtin_type(typ.r_value, val[1]),
-        )
-    if isinstance(typ, ast.BuiltinUnit):
-        assert val is None, f"Expected () but found {type(val)}"
-        return ast.BuiltinUnit()
-    if isinstance(typ, ast.BuiltinByteString):
-        assert isinstance(val, bytes), f"Expected bytes but found {type(val)}"
-    if isinstance(typ, ast.BuiltinBLS12381G1Element):
-        assert isinstance(
-            val, ast.BlstP1Element
-        ), f"Expected BLS12-381 G1 element (compressed form 0x...) but found {type(val)}"
-    if isinstance(typ, ast.BuiltinBLS12381G2Element):
-        assert isinstance(
-            val, ast.BlstP2Element
-        ), f"Expected BLS12-381 G2 element (compressed form 0x...) but found {type(val)}"
-    if isinstance(typ, ast.BuiltinString):
-        assert isinstance(val, str), f"Expected str but found {type(val)}"
-    if isinstance(typ, ast.BuiltinInteger):
-        assert isinstance(val, int), f"Expected int but found {type(val)}"
-    if isinstance(typ, ast.BuiltinBool):
-        assert isinstance(val, bool), f"Expected bool but found {type(val)}"
-    return typ.__class__(val)
+def parse_program(s: str) -> ast.Program:
+    return Parser(s).program()

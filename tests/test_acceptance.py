@@ -11,6 +11,7 @@ from uplc.cost_model import Budget
 from uplc.transformer.unique_variables import UniqueVariableTransformer
 from uplc.util import NodeTransformer
 from uplc.transformer import unique_variables
+from uplc.transformer.discharge import discharge
 from uplc.optimizer import (
     pre_evaluation,
     remove_force_delay,
@@ -70,8 +71,10 @@ class AcceptanceTests(unittest.TestCase):
         try:
             input_parsed = parse(input, filename=input_file_path)
         except Exception:
-            self.assertEqual(
-                "parse error", output, "Parsing program failed unexpectedly"
+            self.assertIn(
+                output,
+                ("parse error", "parse/decode error"),
+                "Parsing program failed unexpectedly",
             )
             return
         try:
@@ -83,6 +86,8 @@ class AcceptanceTests(unittest.TestCase):
             pass
         comp_res = eval(input_parsed)
         res = comp_res.result
+        if not isinstance(res, Exception):
+            res = discharge(res)
         if isinstance(res, Exception):
             self.assertEqual(
                 output, "evaluation failure", "Machine failed but should not fail."
@@ -90,7 +95,7 @@ class AcceptanceTests(unittest.TestCase):
             return
         self.assertNotIn(
             output,
-            ("parse error", "evaluation failure"),
+            ("parse error", "parse/decode error", "evaluation failure"),
             "Program parsed and evaluated but should have thrown error",
         )
         output_parsed = parse(output, filename=output_file_path).term
@@ -104,7 +109,7 @@ class AcceptanceTests(unittest.TestCase):
             output_dumps, res_dumps, f"Program evaluated to wrong output ({dirpath})"
         )
         try:
-            cost_file = next(f for f in files if f.endswith("uplc.budget.expected"))
+            cost_file = next(f for f in files if f.endswith("budget.expected"))
         except StopIteration:
             return
         with open(Path(dirpath).joinpath(cost_file)) as f:

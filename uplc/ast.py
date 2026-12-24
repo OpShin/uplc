@@ -318,6 +318,21 @@ class BuiltinByteString(Constant):
         return BuiltinString(self.value.decode("utf8"))
 
 
+_HASKELL_ESCAPES = {
+    **{chr(i): f"\\^{chr(i + 64)}" for i in range(0x20)},
+    "\a": "\\a",
+    "\b": "\\b",
+    "\f": "\\f",
+    "\n": "\\n",
+    "\r": "\\r",
+    "\t": "\\t",
+    "\v": "\\v",
+    "\x7f": "\\DEL",
+    "\\": "\\\\",
+    '"': '\\"',
+}
+
+
 @dataclass(frozen=True)
 class BuiltinString(Constant):
     value: str
@@ -326,9 +341,9 @@ class BuiltinString(Constant):
         return "string"
 
     def valuestring(self, dialect=UPLCDialect.Plutus):
-        escaped = self.value.encode("unicode_escape").decode()
-        if '"' in escaped:
-            escaped = escaped.replace('"', '\\"')
+        # Haskell string literal syntax (as parsed by the reference implementation)
+        # non-ASCII characters are printed as is
+        escaped = "".join(_HASKELL_ESCAPES.get(c, c) for c in self.value)
         return f'"{escaped}"'
 
     def ex_mem(self) -> int:
@@ -1082,7 +1097,14 @@ def _map_bytes_trunc(foo, fill):
     return ext_trunc_logic
 
 
+def _check_int64(x: BuiltinInteger):
+    """Arguments of type Int in the reference implementation must fit into an Int64"""
+    if not -(2**63) <= x.value < 2**63:
+        raise ValueError(f"Integer argument {x.value} out of Int64 bounds")
+
+
 def _shift_bytes(raw_data: BuiltinByteString, shift_amount: BuiltinInteger):
+    _check_int64(shift_amount)
     # library allows bitops and preserves original len
     data = BitArray(raw_data.value)
     if not data:
@@ -1102,6 +1124,7 @@ def _shift_bytes(raw_data: BuiltinByteString, shift_amount: BuiltinInteger):
 
 
 def _rotate_bytes(raw_data: BuiltinByteString, shift_amount: BuiltinInteger):
+    _check_int64(shift_amount)
     # library allows bitops and preserves original len
     data = BitArray(raw_data.value)
     if not data:

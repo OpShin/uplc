@@ -117,6 +117,8 @@ lib64/
 parts/
 sdist/
 var/
+# upstream conformance test directory named var
+!examples/acceptance_tests/**/var/
 wheels/
 share/python-wheels/
 *.egg-info/
