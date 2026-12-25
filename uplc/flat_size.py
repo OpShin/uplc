@@ -227,24 +227,51 @@ def bound_flat_length(
 class _Summary:
     """Facts about a subterm that do not depend on its context"""
 
-    __slots__ = ("node", "mask", "free", "valid", "bits")
+    __slots__ = (
+        "node",
+        "mask",
+        "free",
+        "max_free_depth",
+        "valid",
+        "bits_offset",
+        "bits",
+        "more_bits",
+    )
 
-    def __init__(self, node, mask, free, valid):
-        # reference to the node, such that its id is not reused while the summary exists
+    def __init__(self, node, mask, free, max_free_depth, valid):
+        # the node, keeps its id from being reused while the summary exists
         self.node = node
         # bit mask of the (hashes of the) names of all variables in the subterm
         self.mask = mask
-        # free variables of the subterm in the order of their first occurrence (as visited by the
-        # generic visitors) -> maximum number of lambdas in the subterm above an occurrence
-        self.free: typing.Dict[str, int] = free
+        # names of the free variables of the subterm in the order of their first occurrence
+        # (as visited by the generic visitors)
+        self.free: typing.Tuple[str, ...] = free
+        # maximum number of lambdas in the subterm above a free variable (-1 if there are none)
+        self.max_free_depth = max_free_depth
         # whether all variables bound in the subterm have de Bruijn indices < 128
         self.valid = valid
-        # offset modulo 8 -> bits of the encoding, if all free variables have indices < 128
-        self.bits = {}
+        # bits of the encoding at an offset modulo 8 (if all free variables have indices < 128),
+        # the first computed offset is stored in slots, further ones in a dict
+        self.bits_offset = -1
+        self.bits = 0
+        self.more_bits = None
+
+    def get_bits(self, offset: int) -> typing.Optional[int]:
+        if self.bits_offset == offset:
+            return self.bits
+        if self.more_bits is not None:
+            return self.more_bits.get(offset)
+        return None
+
+    def set_bits(self, offset: int, bits: int):
+        if self.bits_offset == -1:
+            self.bits_offset, self.bits = offset, bits
+        else:
+            if self.more_bits is None:
+                self.more_bits = {}
+            self.more_bits[offset] = bits
 
 
-# shared, never mutated
-_NO_FREE: typing.Dict[str, int] = {}
 # de Bruijn indices below this bound are encoded in 8 bits
 _SHORT_INDEX_BOUND = 128
 
@@ -253,31 +280,29 @@ def _name_bit(name: str) -> int:
     return 1 << (hash(name) & 63)
 
 
-def _merge_free(a: typing.Dict[str, int], b: typing.Dict[str, int]):
-    if not b:
+def _merge_free(a: typing.Tuple[str, ...], b: typing.Tuple[str, ...]):
+    if not b or a == b:
         return a
     if not a:
         return b
-    merged = dict(a)
-    for k, v in b.items():
-        if k in merged:
-            if v > merged[k]:
-                merged[k] = v
-        else:
-            merged[k] = v
-    return merged
+    seen = set(a)
+    return a + tuple(n for n in b if n not in seen)
 
 
 class FlatSizer:
     """
     Computes bound_flat_length with summaries of subterms that are shared between calls,
     such that mostly only the parts of a term that contain the substituted variable are traversed.
-    The terms passed must not be mutated while the sizer is in use.
+    The terms must not be mutated while the sizer is in use.
     """
 
     def __init__(self):
         self.summaries: typing.Dict[int, _Summary] = {}
-        self.leaf_cache = {}
+
+    def _store(self, node: AST, mask, free, max_free_depth, valid) -> _Summary:
+        s = _Summary(node, mask, free, max_free_depth, valid)
+        self.summaries[id(node)] = s
+        return s
 
     def summary(self, node: AST) -> _Summary:
         s = self.summaries.get(id(node))
@@ -285,56 +310,48 @@ class FlatSizer:
             return s
         node_type = type(node)
         if node_type is Variable:
-            s = _Summary(node, _name_bit(node.name), {node.name: 0}, True)
-        elif node_type is Lambda:
+            return self._store(node, _name_bit(node.name), (node.name,), 0, True)
+        if node_type is Lambda:
             c = self.summary(node.term)
             var = node.var_name
-            free = {k: v + 1 for k, v in c.free.items() if k != var}
+            free = tuple(n for n in c.free if n != var) if var in c.free else c.free
             valid = c.valid and (
-                var not in c.free or c.free[var] + 1 < _SHORT_INDEX_BOUND
+                var not in c.free or c.max_free_depth + 1 < _SHORT_INDEX_BOUND
             )
-            s = _Summary(node, c.mask, free, valid)
-        elif node_type is Delay or node_type is Force:
+            return self._store(
+                node,
+                c.mask,
+                free,
+                c.max_free_depth + 1 if free else -1,
+                valid,
+            )
+        if node_type is Delay or node_type is Force:
             c = self.summary(node.term)
-            s = _Summary(node, c.mask, c.free, c.valid)
-        elif node_type in (Apply, Constr, Case):
+            return self._store(node, c.mask, c.free, c.max_free_depth, c.valid)
+        if node_type in (Apply, Constr, Case):
             if node_type is Apply:
                 children = (node.f, node.x)
             elif node_type is Constr:
                 children = node.fields
             else:
                 children = [node.scrutinee, *node.branches]
-            mask, free, valid = 0, _NO_FREE, True
+            mask, free, max_free_depth, valid = 0, (), -1, True
             for child in children:
                 c = self.summary(child)
                 mask |= c.mask
                 free = _merge_free(free, c.free)
+                if c.max_free_depth > max_free_depth:
+                    max_free_depth = c.max_free_depth
                 valid = valid and c.valid
-            s = _Summary(node, mask, free, valid)
-        elif isinstance(node, _LEAVES):
-            s = _Summary(node, 0, _NO_FREE, True)
-        else:
-            raise UnsupportedTerm(node_type.__name__)
-        self.summaries[id(node)] = s
-        return s
-
-    def leaf_bits(self, node: AST, offset: int) -> int:
-        if type(node) is BuiltIn:
-            return 4 + max(node.builtin.value.bit_length(), 7)
-        key = (id(node), offset)
-        cached = self.leaf_cache.get(key)
-        if cached is not None and cached[0] is node:
-            return cached[1]
-        counter = BitCounter()
-        counter._n = offset
-        FlatEncodingVisitor(counter).visit(node)
-        self.leaf_cache[key] = (node, counter._n - offset)
-        return counter._n - offset
+            return self._store(node, mask, free, max_free_depth, valid)
+        if isinstance(node, _LEAVES):
+            return self._store(node, 0, (), -1, True)
+        raise UnsupportedTerm(node_type.__name__)
 
     def summary_bits(self, node: AST, offset: int) -> int:
         """Bits of the encoding starting at the offset (mod 8), if all free variables have indices < 128"""
         s = self.summary(node)
-        bits = s.bits.get(offset)
+        bits = s.get_bits(offset)
         if bits is not None:
             return bits
         node_type = type(node)
@@ -359,9 +376,15 @@ class FlatSizer:
                 bits += 1
                 bits += self.summary_bits(b, (offset + bits) % 8)
             bits += 1
+        elif node_type is BuiltIn:
+            bits = 4 + max(node.builtin.value.bit_length(), 7)
         else:
-            bits = self.leaf_bits(node, offset)
-        s.bits[offset] = bits
+            # the size of a leaf only depends on the offset modulo 8 (byte-aligned bytestrings)
+            counter = BitCounter()
+            counter._n = offset
+            FlatEncodingVisitor(counter).visit(node)
+            bits = counter._n - offset
+        s.set_bits(offset, bits)
         return bits
 
     def bound_flat_length(
@@ -426,10 +449,11 @@ class FlatSizer:
             # all variables of the subterm have indices < 128 at the current depth
             if not s.valid:
                 return False
-            for v, d in s.free.items():
-                if depth - binders[v][-1] + 1 + d >= _SHORT_INDEX_BOUND:
-                    return False
-            return True
+            if not s.free:
+                return True
+            # index of a free variable = lambdas above it in the subterm + distance to its binder
+            max_distance = depth + 1 - min(binders[v][-1] for v in s.free)
+            return s.max_free_depth + max_distance < _SHORT_INDEX_BOUND
 
         def visit_bits(node: AST, subst: bool):
             nonlocal bits, depth
@@ -473,7 +497,7 @@ class FlatSizer:
                     visit_bits(b, subst)
                 bits += 1
             else:
-                bits += self.leaf_bits(node, bits % 8)
+                bits += self.summary_bits(node, bits % 8)
 
         visit_bits(term, True)
         return _cbor_bytes_length(bits // 8 + 1)
