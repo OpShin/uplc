@@ -1,4 +1,5 @@
 from ..util import NodeTransformer, bind_variables
+from ..flat_size import FlatSizer, UnsupportedTerm
 from ..ast import *
 
 """
@@ -37,23 +38,31 @@ class ApplyLambdaTransformer(NodeTransformer):
         :param max_increase: the maximum allowed increase in AST size when applying the lambda in percentage (e.g. 1.1 = 10% increase allowed)
         """
         self.max_increase = max_increase
+        # computes the sizes of flat encodings, sharing results between the candidates
+        self.sizer = FlatSizer()
 
     def visit_Apply(self, node: Apply) -> AST:
 
         if isinstance(node.f, Lambda) and isinstance(node.x, _CONSTANT_FINAL_RESULTS):
-            from ..tools import flatten
-
             # try to apply
             body = node.f.term
             var_name = node.f.var_name
             arg = node.x
-            # substitute var_name in body with arg
-            new_body = Substitute(var_name, arg).visit(body)
-            # flatten to check size
-            new_body_size = flatten(bind_variables(new_body))
-            node_size = flatten(bind_variables(node))
+            # compare the sizes of the flat encodings of body[var_name := arg] and the node
+            try:
+                new_body_size = self.sizer.bound_flat_length(body, var_name, arg)
+                node_size = self.sizer.bound_flat_length(node)
+                new_body = None
+            except UnsupportedTerm:
+                from ..tools import flatten
+
+                new_body = Substitute(var_name, arg).visit(body)
+                new_body_size = len(flatten(bind_variables(new_body)))
+                node_size = len(flatten(bind_variables(node)))
 
             # check if smaller
-            if len(new_body_size) <= len(node_size) * self.max_increase:
+            if new_body_size <= node_size * self.max_increase:
+                if new_body is None:
+                    new_body = Substitute(var_name, arg).visit(body)
                 return self.visit(new_body)
         return super().generic_visit(node)

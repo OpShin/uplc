@@ -4,6 +4,43 @@ from copy import copy
 from uplc.ast import Lambda, Variable, AST
 
 
+_PLAIN_COPY_TYPES = {}
+
+
+def _has_plain_copy(cls) -> bool:
+    """Whether copy.copy of instances only copies the instance dict (no custom copy/pickle hooks)"""
+    plain = _PLAIN_COPY_TYPES.get(cls)
+    if plain is None:
+        plain = (
+            "__slots__" not in cls.__dict__
+            and all(
+                getattr(cls, hook, None) is getattr(object, hook, None)
+                for hook in (
+                    "__copy__",
+                    "__reduce__",
+                    "__reduce_ex__",
+                    "__getstate__",
+                    "__setstate__",
+                    "__getnewargs__",
+                    "__getnewargs_ex__",
+                )
+            )
+            and not any("__slots__" in base.__dict__ for base in cls.__mro__[1:-1])
+        )
+        _PLAIN_COPY_TYPES[cls] = plain
+    return plain
+
+
+def shallow_copy(node):
+    """Equivalent to copy.copy, faster for plain objects"""
+    cls = type(node)
+    if not _has_plain_copy(cls):
+        return copy(node)
+    new = object.__new__(cls)
+    new.__dict__.update(node.__dict__)
+    return new
+
+
 class NodeVisitor(object):
     """
     A node visitor base class that walks the abstract syntax tree and calls a
@@ -73,7 +110,7 @@ class NodeTransformer(NodeVisitor):
     """
 
     def generic_visit(self, node: AST):
-        node = copy(node)
+        node = shallow_copy(node)
         for field, old_value in iter_fields(node):
             new_node = self.visit(old_value)
             if new_node is None:
